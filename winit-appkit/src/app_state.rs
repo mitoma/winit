@@ -1,4 +1,5 @@
 use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::HashMap;
 use std::mem;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -6,9 +7,10 @@ use std::time::Instant;
 
 use dispatch2::MainThreadBound;
 use objc2::MainThreadMarker;
+use objc2::rc::{Retained, Weak};
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSRunningApplication};
 use objc2_foundation::NSNotification;
-use winit_common::core_foundation::EventLoopProxy;
+use winit_common::core_foundation::{EventLoopProxy, MainRunLoop};
 use winit_common::event_handler::EventHandler;
 use winit_core::application::ApplicationHandler;
 use winit_core::event::{StartCause, WindowEvent};
@@ -17,15 +19,18 @@ use winit_core::window::WindowId;
 
 use super::event_loop::{ActiveEventLoop, notify_windows_of_exit, stop_app_immediately};
 use super::menu;
-use super::observer::{EventLoopWaker, RunLoop};
+use super::observer::EventLoopWaker;
+use crate::data_transfer::DataTransferState;
+use crate::window_delegate::WindowDelegate;
 
 #[derive(Debug)]
 pub(super) struct AppState {
     mtm: MainThreadMarker,
+    data_transfer: DataTransferState,
     activation_policy: Option<NSApplicationActivationPolicy>,
     default_menu: bool,
     activate_ignoring_other_apps: bool,
-    run_loop: RunLoop,
+    run_loop: MainRunLoop,
     event_loop_proxy: Arc<EventLoopProxy>,
     event_handler: EventHandler,
     stop_on_launch: Cell<bool>,
@@ -43,6 +48,7 @@ pub(super) struct AppState {
     start_time: Cell<Option<Instant>>,
     wait_timeout: Cell<Option<Instant>>,
     pending_redraw: RefCell<Vec<WindowId>>,
+    windows: RefCell<HashMap<WindowId, MainThreadBound<Weak<WindowDelegate>>>>,
     // NOTE: This is strongly referenced by our `NSWindowDelegate` and our `NSView` subclass, and
     // as such should be careful to not add fields that, in turn, strongly reference those.
 }
@@ -65,10 +71,11 @@ impl AppState {
 
         let this = Rc::new(Self {
             mtm,
+            data_transfer: Default::default(),
             activation_policy,
             default_menu,
             activate_ignoring_other_apps,
-            run_loop: RunLoop::main(mtm),
+            run_loop: MainRunLoop::get(mtm),
             event_loop_proxy,
             event_handler: EventHandler::new(),
             stop_on_launch: Cell::new(false),
@@ -82,6 +89,7 @@ impl AppState {
             waker: RefCell::new(EventLoopWaker::new()),
             start_time: Cell::new(None),
             wait_timeout: Cell::new(None),
+            windows: Default::default(),
             pending_redraw: RefCell::new(vec![]),
         });
 
@@ -96,10 +104,23 @@ impl AppState {
             .clone()
     }
 
+    pub fn with_window_delegate_on_main<F, R>(&self, id: WindowId, func: F) -> Option<R>
+    where
+        F: FnOnce(Retained<WindowDelegate>) -> R + Send,
+        R: Send,
+    {
+        self.windows.borrow_mut().get(&id)?.get_on_main(move |delegate| delegate.load().map(func))
+    }
+
+    pub fn register_window(&self, window: &Retained<WindowDelegate>, mtm: MainThreadMarker) {
+        let id = window.id();
+        let window_downgraded = Weak::from_retained(window);
+        self.windows.borrow_mut().insert(id, MainThreadBound::new(window_downgraded, mtm));
+    }
+
     // NOTE: This notification will, globally, only be emitted once,
     // no matter how many `EventLoop`s the user creates.
     pub fn did_finish_launching(self: &Rc<Self>, _notification: &NSNotification) {
-        trace_scope!("NSApplicationDidFinishLaunchingNotification");
         self.is_launched.set(true);
 
         let app = NSApplication::sharedApplication(self.mtm);
@@ -154,7 +175,6 @@ impl AppState {
     }
 
     pub fn will_terminate(self: &Rc<Self>, _notification: &NSNotification) {
-        trace_scope!("NSApplicationWillTerminateNotification");
         let app = NSApplication::sharedApplication(self.mtm);
         notify_windows_of_exit(&app);
         self.event_handler.terminate();
@@ -165,7 +185,7 @@ impl AppState {
     /// of the given closure.
     pub fn set_event_handler<R>(
         &self,
-        handler: impl ApplicationHandler,
+        handler: &mut dyn ApplicationHandler,
         closure: impl FnOnce() -> R,
     ) -> R {
         self.event_handler.set(Box::new(handler), closure)
@@ -238,6 +258,10 @@ impl AppState {
         self.control_flow.set(value)
     }
 
+    pub(super) fn is_handling_event(&self) -> bool {
+        self.event_handler.in_use()
+    }
+
     pub fn control_flow(&self) -> ControlFlow {
         self.control_flow.get()
     }
@@ -265,7 +289,7 @@ impl AppState {
         if !pending_redraw.contains(&window_id) {
             pending_redraw.push(window_id);
         }
-        self.run_loop.wakeup();
+        self.run_loop.wake_up();
     }
 
     #[track_caller]
@@ -310,6 +334,7 @@ impl AppState {
     // Called by RunLoopObserver after finishing waiting for new events
     pub fn wakeup(self: &Rc<Self>) {
         // Return when in event handler due to https://github.com/rust-windowing/winit/issues/1779
+        // (we have registered to observe all modes, including modal event loops).
         if !self.event_handler.ready() || !self.is_running() {
             return;
         }
@@ -338,8 +363,7 @@ impl AppState {
     // Called by RunLoopObserver before waiting for new events
     pub fn cleared(self: &Rc<Self>) {
         // Return when in event handler due to https://github.com/rust-windowing/winit/issues/1779
-        // XXX: how does it make sense that `event_handler.ready()` can ever return `false` here if
-        // we're about to return to the `CFRunLoop` to poll for new events?
+        // (we have registered to observe all modes, including modal event loops).
         if !self.event_handler.ready() || !self.is_running() {
             return;
         }
@@ -372,6 +396,19 @@ impl AppState {
             ControlFlow::WaitUntil(instant) => Some(instant),
         };
         self.waker.borrow_mut().start_at(min_timeout(wait_timeout, app_timeout));
+    }
+
+    pub fn data_transfer(&self) -> &DataTransferState {
+        &self.data_transfer
+    }
+
+    pub fn clipboard_window(&self, mtm: MainThreadMarker) -> Option<WindowId> {
+        let windows = self.windows.borrow();
+
+        windows
+            .iter()
+            .find_map(|(id, window)| window.get(mtm).load()?.has_focus().then_some(*id))
+            .or_else(|| windows.iter().find_map(|(id, window)| window.get(mtm).load().map(|_| *id)))
     }
 }
 

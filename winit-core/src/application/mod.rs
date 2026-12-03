@@ -180,7 +180,7 @@ pub trait ApplicationHandler {
     ///         }
     ///     });
     ///
-    ///     event_loop.run_app(MyApp { receiver })?;
+    ///     event_loop.run_app(Box::new(MyApp { receiver }))?;
     ///
     ///     background_thread.join().unwrap();
     ///

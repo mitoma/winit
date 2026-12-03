@@ -6,6 +6,7 @@ use std::ptr;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
+use dispatch2::MainThreadBound;
 use dpi::{
     LogicalInsets, LogicalPosition, LogicalSize, PhysicalInsets, PhysicalPosition, PhysicalSize,
     Position, Size,
@@ -18,15 +19,20 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAppKitVersionNumber, NSAppKitVersionNumber10_12, NSAppearance, NSAppearanceCustomization,
-    NSAppearanceNameAqua, NSApplication, NSApplicationPresentationOptions, NSBackingStoreType,
-    NSColor, NSDraggingDestination, NSDraggingInfo, NSRequestUserAttentionType, NSScreen,
-    NSToolbar, NSView, NSViewFrameDidChangeNotification, NSWindow, NSWindowButton,
+    NSAppearanceNameAqua, NSApplication, NSApplicationPresentationOptions,
+    NSAutoresizingMaskOptions, NSBackingStoreType, NSColor, NSDragOperation, NSDraggingContext,
+    NSDraggingDestination, NSDraggingInfo, NSDraggingSession, NSDraggingSource,
+    NSPasteboardTypeFileURL, NSPasteboardTypeHTML, NSPasteboardTypePNG, NSPasteboardTypeSound,
+    NSPasteboardTypeString, NSPasteboardTypeTIFF, NSRequestUserAttentionType, NSScreen, NSToolbar,
+    NSView, NSViewFrameDidChangeNotification, NSWindow, NSWindowButton, NSWindowCollectionBehavior,
     NSWindowDelegate, NSWindowLevel, NSWindowOcclusionState, NSWindowOrderingMode,
     NSWindowSharingType, NSWindowStyleMask, NSWindowTabbingMode, NSWindowTitleVisibility,
     NSWindowToolbarStyle,
 };
-#[allow(deprecated)]
-use objc2_app_kit::{NSFilenamesPboardType, NSWindowFullScreenButton};
+#[cfg(not(feature = "private-apple-apis"))]
+use objc2_app_kit::{
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
+};
 use objc2_core_foundation::{CGFloat, CGPoint};
 use objc2_core_graphics::{
     CGAcquireDisplayFadeReservation, CGAssociateMouseAndMouseCursorPosition, CGDisplayCapture,
@@ -41,26 +47,29 @@ use objc2_foundation::{
     NSObjectNSDelayedPerforming, NSObjectNSKeyValueObserverRegistration, NSObjectProtocol, NSPoint,
     NSRect, NSSize, NSString, ns_string,
 };
-use tracing::{trace, warn};
+use tracing::{debug_span, trace, warn};
+use winit_common::core_foundation::MainRunLoop;
+use winit_common::positioner::place_window;
 use winit_core::cursor::Cursor;
-use winit_core::error::{NotSupportedError, RequestError};
+use winit_core::data_transfer::DataTransferId;
+use winit_core::error::{CreateWindowError, InvalidInput, NotSupportedError, RequestError};
 use winit_core::event::{SurfaceSizeWriter, WindowEvent};
 use winit_core::icon::Icon;
 use winit_core::monitor::{Fullscreen, MonitorHandle as CoreMonitorHandle, MonitorHandleProvider};
 use winit_core::window::{
     CursorGrabMode, ImeCapabilities, ImeRequest, ImeRequestError, ResizeDirection, Theme,
-    UserAttentionType, WindowAttributes, WindowButtons, WindowId, WindowLevel,
+    UserAttentionType, WindowAttributes, WindowButtons, WindowId, WindowLevel, WindowPositioner,
+    WindowType,
 };
 
 use super::app_state::AppState;
 use super::cursor::{CustomCursor, cursor_from_icon};
-use super::ffi;
 use super::monitor::{self, MonitorHandle, flip_window_screen_coordinates, get_display_id};
-use super::observer::RunLoop;
 use super::util::cgerr;
 use super::view::WinitView;
 use super::window::{WinitPanel, WinitWindow, window_id};
-use crate::{OptionAsAlt, WindowAttributesMacOS, WindowExtMacOS};
+use crate::data_transfer::ns_drag_operation_to_dnd_action;
+use crate::{BlurMaterial, OptionAsAlt, WindowAttributesMacOS, WindowExtMacOS};
 
 #[derive(Debug)]
 pub(crate) struct State {
@@ -68,6 +77,13 @@ pub(crate) struct State {
     app_state: Rc<AppState>,
 
     window: Retained<NSWindow>,
+
+    view: Retained<WinitView>,
+
+    #[cfg(not(feature = "private-apple-apis"))]
+    blur_view: RefCell<Option<Retained<NSVisualEffectView>>>,
+
+    blur_material: Cell<BlurMaterial>,
 
     // During `windowDidResize`, we use this to only send Moved if the position changed.
     //
@@ -107,6 +123,26 @@ pub(crate) struct State {
     is_simple_fullscreen: Cell<bool>,
     saved_style: Cell<Option<NSWindowStyleMask>>,
     is_borderless_game: Cell<bool>,
+    /// The window's role, used for creation/role behavior (decorations, activation/keyboard-grab
+    /// default, initial placement). Does *not* determine whether the window is anchor-positioned
+    /// -- see `anchored`.
+    window_type: WindowType,
+    /// Whether this window is positioned relative to its parent using the anchor/gravity/
+    /// positioner system, either because it's a [`WindowType::Popup`] or because anchor
+    /// attributes were set on a [`WindowType::Window`]. Gates the parent-relative coordinate
+    /// frame used when applying anchor/gravity/positioner-offset changes.
+    anchored: bool,
+    /// Whether this window is placed by the positioner system (and re-placed when its parent
+    /// moves). Unlike `anchored`, this is not the case for a [`WindowType::Dialog`], which only
+    /// uses the parent's coordinate frame.
+    auto_placed: bool,
+    positioner: RefCell<WindowPositioner>,
+    /// For a modal [`WindowType::Dialog`]: the parent window it is presented on as a sheet.
+    modal_parent: Option<Retained<NSWindow>>,
+    /// Whether this modal dialog has been handed to its parent with `beginSheet`. Tracked here
+    /// rather than via `sheetParent`, since a sheet queued behind another sheet on the same parent
+    /// has no `sheetParent` until it is actually presented.
+    sheet_begun: Cell<bool>,
 }
 
 define_class!(
@@ -121,14 +157,14 @@ define_class!(
     unsafe impl NSWindowDelegate for WindowDelegate {
         #[unsafe(method(windowShouldClose:))]
         fn window_should_close(&self, _: Option<&AnyObject>) -> bool {
-            trace_scope!("windowShouldClose:");
+            let _entered = debug_span!("windowShouldClose:").entered();
             self.queue_event(WindowEvent::CloseRequested);
             false
         }
 
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _: Option<&AnyObject>) {
-            trace_scope!("windowWillClose:");
+            let _entered = debug_span!("windowWillClose:").entered();
             // `setDelegate:` retains the previous value and then autoreleases it
             autoreleasepool(|_| {
                 // Since El Capitan, we need to be careful that delegate methods can't
@@ -140,14 +176,17 @@ define_class!(
 
         #[unsafe(method(windowDidResize:))]
         fn window_did_resize(&self, _: Option<&AnyObject>) {
-            trace_scope!("windowDidResize:");
+            let _entered = debug_span!("windowDidResize:").entered();
             // NOTE: WindowEvent::SurfaceResized is reported using NSViewFrameDidChangeNotification.
             self.emit_move_event();
+            // `windowDidMove:` isn't triggered when a move is part of a resize (e.g. dragging the
+            // top or left edge), so anchored children need repositioning here too.
+            self.reposition_child_windows();
         }
 
         #[unsafe(method(windowWillStartLiveResize:))]
         fn window_will_start_live_resize(&self, _: Option<&AnyObject>) {
-            trace_scope!("windowWillStartLiveResize:");
+            let _entered = debug_span!("windowWillStartLiveResize:").entered();
 
             let increments = self.ivars().surface_resize_increments.get();
             self.set_resize_increments_inner(increments);
@@ -155,20 +194,21 @@ define_class!(
 
         #[unsafe(method(windowDidEndLiveResize:))]
         fn window_did_end_live_resize(&self, _: Option<&AnyObject>) {
-            trace_scope!("windowDidEndLiveResize:");
+            let _entered = debug_span!("windowDidEndLiveResize:").entered();
             self.set_resize_increments_inner(NSSize::new(1., 1.));
         }
 
         // This won't be triggered if the move was part of a resize.
         #[unsafe(method(windowDidMove:))]
         fn window_did_move(&self, _: Option<&AnyObject>) {
-            trace_scope!("windowDidMove:");
+            let _entered = debug_span!("windowDidMove:").entered();
             self.emit_move_event();
+            self.reposition_child_windows();
         }
 
         #[unsafe(method(windowDidChangeBackingProperties:))]
         fn window_did_change_backing_properties(&self, _: Option<&AnyObject>) {
-            trace_scope!("windowDidChangeBackingProperties:");
+            let _entered = debug_span!("windowDidChangeBackingProperties:").entered();
             let scale_factor = self.scale_factor();
             if scale_factor == self.ivars().previous_scale_factor.get() {
                 return;
@@ -177,14 +217,14 @@ define_class!(
 
             let mtm = MainThreadMarker::from(self);
             let this = self.retain();
-            RunLoop::main(mtm).queue_closure(move || {
+            MainRunLoop::get(mtm).queue_closure(move || {
                 this.handle_scale_factor_changed(scale_factor);
             });
         }
 
         #[unsafe(method(windowDidBecomeKey:))]
         fn window_did_become_key(&self, _: Option<&AnyObject>) {
-            trace_scope!("windowDidBecomeKey:");
+            let _entered = debug_span!("windowDidBecomeKey:").entered();
             // TODO: center the cursor if the window had mouse grab when it
             // lost focus
             self.queue_event(WindowEvent::Focused(true));
@@ -192,7 +232,7 @@ define_class!(
 
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _: Option<&AnyObject>) {
-            trace_scope!("windowDidResignKey:");
+            let _entered = debug_span!("windowDidResignKey:").entered();
             // It happens rather often, e.g. when the user is Cmd+Tabbing, that the
             // NSWindowDelegate will receive a didResignKey event despite no event
             // being received when the modifiers are released. This is because
@@ -208,7 +248,7 @@ define_class!(
         /// Invoked when before enter fullscreen
         #[unsafe(method(windowWillEnterFullScreen:))]
         fn window_will_enter_fullscreen(&self, _: Option<&AnyObject>) {
-            trace_scope!("windowWillEnterFullScreen:");
+            let _entered = debug_span!("windowWillEnterFullScreen:").entered();
 
             self.ivars().maximized.set(self.is_zoomed());
             let mut fullscreen = self.ivars().fullscreen.borrow_mut();
@@ -221,6 +261,7 @@ define_class!(
                 // in fullscreen, so we must've reached here by `set_fullscreen`
                 // as it updates the state
                 Some(Fullscreen::Borderless(_)) => (),
+                Some(_) => (),
                 // Otherwise, we must've reached fullscreen by the user clicking
                 // on the green fullscreen button. Update state!
                 None => {
@@ -236,7 +277,7 @@ define_class!(
         /// Invoked when before exit fullscreen
         #[unsafe(method(windowWillExitFullScreen:))]
         fn window_will_exit_fullscreen(&self, _: Option<&AnyObject>) {
-            trace_scope!("windowWillExitFullScreen:");
+            let _entered = debug_span!("windowWillExitFullScreen:").entered();
 
             self.ivars().in_fullscreen_transition.set(true);
         }
@@ -247,7 +288,7 @@ define_class!(
             _: Option<&AnyObject>,
             proposed_options: NSApplicationPresentationOptions,
         ) -> NSApplicationPresentationOptions {
-            trace_scope!("window:willUseFullScreenPresentationOptions:");
+            let _entered = debug_span!("window:willUseFullScreenPresentationOptions:").entered();
             // Generally, games will want to disable the menu bar and the dock. Ideally,
             // this would be configurable by the user. Unfortunately because of our
             // `CGShieldingWindowLevel() + 1` hack (see `set_fullscreen`), our window is
@@ -270,7 +311,7 @@ define_class!(
         /// Invoked when entered fullscreen
         #[unsafe(method(windowDidEnterFullScreen:))]
         fn window_did_enter_fullscreen(&self, _: Option<&AnyObject>) {
-            trace_scope!("windowDidEnterFullScreen:");
+            let _entered = debug_span!("windowDidEnterFullScreen:").entered();
             self.ivars().initial_fullscreen.set(false);
             self.ivars().in_fullscreen_transition.set(false);
             if let Some(target_fullscreen) = self.ivars().target_fullscreen.take() {
@@ -281,7 +322,7 @@ define_class!(
         /// Invoked when exited fullscreen
         #[unsafe(method(windowDidExitFullScreen:))]
         fn window_did_exit_fullscreen(&self, _: Option<&AnyObject>) {
-            trace_scope!("windowDidExitFullScreen:");
+            let _entered = debug_span!("windowDidExitFullScreen:").entered();
 
             self.restore_state_from_fullscreen();
             self.ivars().in_fullscreen_transition.set(false);
@@ -308,7 +349,7 @@ define_class!(
         /// work you may have done to prepare to enter full-screen mode.
         #[unsafe(method(windowDidFailToEnterFullScreen:))]
         fn window_did_fail_to_enter_fullscreen(&self, _: Option<&AnyObject>) {
-            trace_scope!("windowDidFailToEnterFullScreen:");
+            let _entered = debug_span!("windowDidFailToEnterFullScreen:").entered();
             self.ivars().in_fullscreen_transition.set(false);
             self.ivars().target_fullscreen.replace(None);
             if self.ivars().initial_fullscreen.get() {
@@ -327,135 +368,241 @@ define_class!(
         // Invoked when the occlusion state of the window changes
         #[unsafe(method(windowDidChangeOcclusionState:))]
         fn window_did_change_occlusion_state(&self, _: Option<&AnyObject>) {
-            trace_scope!("windowDidChangeOcclusionState:");
+            let _entered = debug_span!("windowDidChangeOcclusionState:").entered();
             let visible = self.window().occlusionState().contains(NSWindowOcclusionState::Visible);
             self.queue_event(WindowEvent::Occluded(!visible));
+
+            // We do this here rather than in `window:willUseFullScreenPresentationOptions`
+            // because doing it there leaves the menu bar interactable despite being hidden.
+            // Moving it here produces the most consistent results.
+            if self.is_borderless_game()
+                && matches!(*self.ivars().fullscreen.borrow(), Some(Fullscreen::Borderless(_)))
+            {
+                let mtm = MainThreadMarker::from(self);
+                let app = NSApplication::sharedApplication(mtm);
+                app.setPresentationOptions(
+                    NSApplicationPresentationOptions::HideDock
+                        | NSApplicationPresentationOptions::HideMenuBar,
+                );
+            }
         }
 
         #[unsafe(method(windowDidChangeScreen:))]
         fn window_did_change_screen(&self, _: Option<&AnyObject>) {
-            trace_scope!("windowDidChangeScreen:");
+            let _entered = debug_span!("windowDidChangeScreen:").entered();
             let is_simple_fullscreen = self.ivars().is_simple_fullscreen.get();
-            if is_simple_fullscreen {
-                if let Some(screen) = self.window().screen() {
-                    self.window().setFrame_display(screen.frame(), true);
-                }
+            if is_simple_fullscreen && let Some(screen) = self.window().screen() {
+                self.window().setFrame_display(screen.frame(), true);
             }
+        }
+    }
+
+    unsafe impl NSDraggingSource for WindowDelegate {
+        #[unsafe(method(draggingSession:sourceOperationMaskForDraggingContext:))]
+        fn dragging_session_source_operation_mask(
+            &self,
+            _: &NSDraggingSession,
+            _: NSDraggingContext,
+        ) -> NSDragOperation {
+            self.view().drag_operations()
+        }
+
+        #[unsafe(method(draggingSession:endedAtPoint:operation:))]
+        fn dragging_session_ended_at_point(
+            &self,
+            session: &NSDraggingSession,
+            _: NSPoint,
+            operation: NSDragOperation,
+        ) {
+            let id = DataTransferId::from_raw(session.draggingSequenceNumber() as i64);
+            if operation == NSDragOperation::None {
+                self.queue_event(WindowEvent::OutgoingDragCanceled { id });
+            } else {
+                self.queue_event(WindowEvent::OutgoingDragDropped {
+                    id,
+                    action: ns_drag_operation_to_dnd_action(operation),
+                });
+            }
+
+            self.view().clear_dragging_session(session);
         }
     }
 
     unsafe impl NSDraggingDestination for WindowDelegate {
         /// Invoked when the dragged image enters destination bounds or frame
         #[unsafe(method(draggingEntered:))]
-        fn dragging_entered(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
-            trace_scope!("draggingEntered:");
+        fn dragging_entered(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            let _entered = debug_span!("draggingEntered:").entered();
 
-            use std::path::PathBuf;
-
-            let pb = sender.draggingPasteboard();
-
-            #[allow(deprecated)]
-            let property_list = match pb.propertyListForType(unsafe { NSFilenamesPboardType }) {
-                Some(property_list) => property_list,
-                None => return false.into(),
-            };
-
-            let paths = property_list
-                .downcast::<NSArray>()
-                .unwrap()
-                .into_iter()
-                .map(|file| PathBuf::from(file.downcast::<NSString>().unwrap().to_string()))
-                .collect();
+            let pb =
+                MainThreadBound::new(sender.draggingPasteboard(), MainThreadMarker::new().unwrap());
 
             let dl = sender.draggingLocation();
             let dl = self.view().convertPoint_fromView(dl, None);
             let position =
                 LogicalPosition::<f64>::from((dl.x, dl.y)).to_physical(self.scale_factor());
 
-            self.queue_event(WindowEvent::DragEntered { paths, position });
+            let window_id = self.id();
 
-            true
+            let vars = self.ivars();
+
+            let source_operations = sender.draggingSourceOperationMask();
+
+            let transfer_id = DataTransferId::from_raw(sender.draggingSequenceNumber() as i64);
+            let data_transfer = vars.app_state.data_transfer();
+            data_transfer.register_drag(transfer_id, &pb, window_id);
+
+            self.queue_event(WindowEvent::DragEntered {
+                id: transfer_id,
+                position: Some(position),
+            });
+
+            data_transfer.proposed_drag_operation(source_operations)
         }
 
         #[unsafe(method(wantsPeriodicDraggingUpdates))]
         fn wants_periodic_dragging_updates(&self) -> bool {
-            trace_scope!("wantsPeriodicDraggingUpdates:");
+            let _entered = debug_span!("wantsPeriodicDraggingUpdates:").entered();
             true
         }
 
         /// Invoked periodically as the image is held within the destination area, allowing
         /// modification of the dragging operation or mouse-pointer position.
         #[unsafe(method(draggingUpdated:))]
-        fn dragging_updated(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
-            trace_scope!("draggingUpdated:");
+        fn dragging_updated(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            let _entered = debug_span!("draggingUpdated:").entered();
+
+            let vars = self.ivars();
+
+            let data_transfer = vars.app_state.data_transfer();
+            let Some(transfer_id) = data_transfer.current_drag_id() else {
+                return NSDragOperation::empty();
+            };
+
+            let pb =
+                MainThreadBound::new(sender.draggingPasteboard(), MainThreadMarker::new().unwrap());
+
+            let source_operations = sender.draggingSourceOperationMask();
+
+            data_transfer.pasteboards().set_pasteboard(transfer_id, &pb);
 
             let dl = sender.draggingLocation();
             let dl = self.view().convertPoint_fromView(dl, None);
             let position =
                 LogicalPosition::<f64>::from((dl.x, dl.y)).to_physical(self.scale_factor());
 
-            self.queue_event(WindowEvent::DragMoved { position });
+            let proposed_action = data_transfer.proposed_drag_action(source_operations);
 
-            true
+            self.queue_event(WindowEvent::DragPosition {
+                id: transfer_id,
+                position,
+                proposed_action,
+            });
+
+            data_transfer.proposed_drag_operation(source_operations)
         }
 
         /// Invoked when the image is released
         #[unsafe(method(prepareForDragOperation:))]
         fn prepare_for_drag_operation(&self, _sender: &NSObject) -> bool {
-            trace_scope!("prepareForDragOperation:");
+            let _entered = debug_span!("prepareForDragOperation:").entered();
             true
         }
 
         /// Invoked after the released image has been removed from the screen
         #[unsafe(method(performDragOperation:))]
         fn perform_drag_operation(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
-            trace_scope!("performDragOperation:");
+            let _entered = debug_span!("performDragOperation:").entered();
 
-            use std::path::PathBuf;
+            let vars = self.ivars();
 
-            let pb = sender.draggingPasteboard();
-
-            #[allow(deprecated)]
-            let property_list = match pb.propertyListForType(unsafe { NSFilenamesPboardType }) {
-                Some(property_list) => property_list,
-                None => return false.into(),
+            let data_transfer = vars.app_state.data_transfer();
+            let Some(transfer_id) = data_transfer.current_drag_id() else {
+                return false.into();
             };
 
-            let paths = property_list
-                .downcast::<NSArray>()
-                .unwrap()
-                .into_iter()
-                .map(|file| PathBuf::from(file.downcast::<NSString>().unwrap().to_string()))
-                .collect();
+            let pb =
+                MainThreadBound::new(sender.draggingPasteboard(), MainThreadMarker::new().unwrap());
+
+            let source_operations = sender.draggingSourceOperationMask();
+            // let operations = ns_drag_operation_to_dnd_actions(source_operations);
+
+            data_transfer.pasteboards().set_pasteboard(transfer_id, &pb);
 
             let dl = sender.draggingLocation();
             let dl = self.view().convertPoint_fromView(dl, None);
             let position =
                 LogicalPosition::<f64>::from((dl.x, dl.y)).to_physical(self.scale_factor());
 
-            self.queue_event(WindowEvent::DragDropped { paths, position });
+            let proposed_action = data_transfer.proposed_drag_action(source_operations);
 
+            self.queue_event(WindowEvent::DragPosition {
+                id: transfer_id,
+                position,
+                proposed_action,
+            });
+
+            // Check again, in case the application updated
+            let proposed_action = data_transfer.proposed_drag_action(source_operations);
+
+            self.queue_event(WindowEvent::DragDropped { id: transfer_id, proposed_action });
+
+            // We assume that if the OS has sent `perform_drag_operation`, that the drag succeeded.
+            // We may want to extend this API in the future to allow signalling that the final drop
+            // failed.
             true
         }
 
         /// Invoked when the dragging operation is complete
         #[unsafe(method(concludeDragOperation:))]
         fn conclude_drag_operation(&self, _sender: Option<&NSObject>) {
-            trace_scope!("concludeDragOperation:");
+            let _entered = debug_span!("concludeDragOperation:").entered();
+            let vars = self.ivars();
+
+            let data_transfer = vars.app_state.data_transfer();
+            data_transfer.pasteboards().remove_deloaded_pasteboards();
+            if let Some(id) = data_transfer.current_drag_id() {
+                data_transfer.remove_drag(id);
+            }
         }
 
         /// Invoked when the dragging operation is cancelled
         #[unsafe(method(draggingExited:))]
         fn dragging_exited(&self, sender: Option<&ProtocolObject<dyn NSDraggingInfo>>) {
-            trace_scope!("draggingExited:");
+            let _entered = debug_span!("draggingExited:").entered();
 
-            let position = sender.map(|sender| {
+            let vars = self.ivars();
+
+            let data_transfer = vars.app_state.data_transfer();
+            let Some(transfer_id) = data_transfer.current_drag_id() else {
+                return;
+            };
+
+            if let Some(sender) = sender {
+                let pb = MainThreadBound::new(
+                    sender.draggingPasteboard(),
+                    MainThreadMarker::new().unwrap(),
+                );
+                data_transfer.pasteboards().set_pasteboard(transfer_id, &pb);
+
                 let dl = sender.draggingLocation();
                 let dl = self.view().convertPoint_fromView(dl, None);
-                LogicalPosition::<f64>::from((dl.x, dl.y)).to_physical(self.scale_factor())
-            });
+                let position =
+                    LogicalPosition::<f64>::from((dl.x, dl.y)).to_physical(self.scale_factor());
 
-            self.queue_event(WindowEvent::DragLeft { position });
+                let source_operations = sender.draggingSourceOperationMask();
+                let proposed_action = data_transfer.proposed_drag_action(source_operations);
+
+                self.queue_event(WindowEvent::DragPosition {
+                    id: transfer_id,
+                    position,
+                    proposed_action,
+                });
+            }
+
+            self.queue_event(WindowEvent::DragLeft { id: transfer_id });
+
+            data_transfer.remove_drag(transfer_id);
         }
     }
 
@@ -469,7 +616,7 @@ define_class!(
             change: Option<&NSDictionary<NSKeyValueChangeKey, AnyObject>>,
             _context: *mut c_void,
         ) {
-            trace_scope!("observeValueForKeyPath:ofObject:change:context:");
+            let _entered = debug_span!("observeValueForKeyPath:ofObject:change:context:").entered();
             // NOTE: We don't _really_ need to check the key path, as there should only be one, but
             // in the future we might want to observe other key paths.
             if key_path == Some(ns_string!("effectiveAppearance")) {
@@ -523,8 +670,9 @@ fn new_window(
     app_state: &Rc<AppState>,
     attrs: &WindowAttributes,
     macos_attrs: &WindowAttributesMacOS,
+    anchored: bool,
     mtm: MainThreadMarker,
-) -> Option<Retained<NSWindow>> {
+) -> Option<(Retained<NSWindow>, Retained<WinitView>)> {
     autoreleasepool(|_| {
         let screen = match attrs.fullscreen.clone() {
             Some(Fullscreen::Borderless(Some(monitor)))
@@ -533,6 +681,7 @@ fn new_window(
                 monitor.ns_screen(mtm).or_else(|| NSScreen::mainScreen(mtm))
             },
             Some(Fullscreen::Borderless(None)) => NSScreen::mainScreen(mtm),
+            Some(_) => NSScreen::mainScreen(mtm),
             None => None,
         };
         let frame = match &screen {
@@ -549,6 +698,12 @@ fn new_window(
                     None => NSSize::new(800.0, 600.0),
                 };
                 let position = match attrs.position {
+                    // An anchored window's position is parent-relative; it's applied in
+                    // `WindowDelegate::new` (after the delegate exists) via the shared
+                    // translation in `set_outer_position`. A parentless anchored window can't be
+                    // positioned that way, so it falls through to the same handling as a
+                    // non-anchored window below.
+                    _ if anchored && attrs.parent_window().is_some() => NSPoint::new(0.0, 0.0),
                     Some(position) => {
                         let position = position.to_logical(scale_factor);
                         flip_window_screen_coordinates(NSRect::new(
@@ -606,6 +761,8 @@ fn new_window(
         // confusing issues with the window not being properly activated.
         //
         // Winit ensures this by not allowing access to `ActiveEventLoop` before handling events.
+        // Panels (including popups) are non-activating so they don't steal key focus
+        // from their parent (matching menu/combobox semantics).
         let window: Retained<NSWindow> = if macos_attrs.panel {
             masks |= NSWindowStyleMask::NonactivatingPanel;
 
@@ -660,7 +817,7 @@ fn new_window(
         if macos_attrs.titlebar_buttons_hidden {
             for titlebar_button in &[
                 #[allow(deprecated)]
-                NSWindowFullScreenButton,
+                objc2_app_kit::NSWindowFullScreenButton,
                 NSWindowButton::MiniaturizeButton,
                 NSWindowButton::CloseButton,
                 NSWindowButton::ZoomButton,
@@ -680,25 +837,29 @@ fn new_window(
             window.setToolbarStyle(NSWindowToolbarStyle::Unified);
         }
 
-        if !attrs.enabled_buttons.contains(WindowButtons::MAXIMIZE) {
-            if let Some(button) = window.standardWindowButton(NSWindowButton::ZoomButton) {
-                button.setEnabled(false);
-            }
+        if !attrs.enabled_buttons.contains(WindowButtons::MAXIMIZE)
+            && let Some(button) = window.standardWindowButton(NSWindowButton::ZoomButton)
+        {
+            button.setEnabled(false);
         }
 
         if !macos_attrs.has_shadow {
             window.setHasShadow(false);
         }
-        if attrs.position.is_none() {
+        if macos_attrs.fullscreen_auxiliary {
+            // This must happen before the window is ordered on screen (below, and in
+            // `WindowDelegate::new`), so that showing the window doesn't make macOS
+            // switch away from an active fullscreen Space or attempt Split View tiling.
+            window.setCollectionBehavior(
+                window.collectionBehavior() | NSWindowCollectionBehavior::FullScreenAuxiliary,
+            );
+        }
+        // Center window if the position is not set or it doesn't have any parent
+        if attrs.position.is_none() && !(anchored && attrs.parent_window().is_some()) {
             window.center();
         }
 
-        let view = WinitView::new(
-            app_state,
-            macos_attrs.accepts_first_mouse,
-            macos_attrs.option_as_alt,
-            mtm,
-        );
+        let view = WinitView::new(app_state, macos_attrs.option_as_alt, mtm);
 
         // The default value of `setWantsBestResolutionOpenGLSurface:` was `false` until
         // macos 10.14 and `true` after 10.15, we should set it to `YES` or `NO` to avoid
@@ -715,13 +876,22 @@ fn new_window(
             view.setWantsLayer(true);
         }
 
+        let content_view = NSView::new(mtm);
+        window.setContentView(Some(&content_view));
+
+        view.setFrame(content_view.bounds());
+        view.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
+        content_view.addSubview(&view);
+
         // Configure the new view as the "key view" for the window
-        window.setContentView(Some(&view));
         window.setInitialFirstResponder(Some(&view));
 
         // Configure the view to send notifications whenever its frame rectangle changes.
         //
-        // We explicitly do this _after_ setting the view as the content view of the window, to
+        // We explicitly do this _after_ adding the view to the window, to
         // avoid a resize event when creating the window.
         view.setPostsFrameChangedNotifications(true);
         // `setPostsFrameChangedNotifications` posts the notification immediately, so register the
@@ -742,11 +912,7 @@ fn new_window(
             window.setBackgroundColor(Some(&NSColor::clearColor()));
         }
 
-        // register for drag and drop operations.
-        #[allow(deprecated)]
-        window.registerForDraggedTypes(&NSArray::from_slice(&[unsafe { NSFilenamesPboardType }]));
-
-        Some(window)
+        Some((window, view))
     })
 }
 
@@ -755,16 +921,41 @@ impl WindowDelegate {
         app_state: &Rc<AppState>,
         mut attrs: WindowAttributes,
         mtm: MainThreadMarker,
-    ) -> Result<Retained<Self>, RequestError> {
-        let macos_attrs = attrs
+    ) -> Result<Retained<Self>, CreateWindowError> {
+        let mut macos_attrs = attrs
             .platform
             .take()
             .and_then(|attrs| attrs.cast::<WindowAttributesMacOS>().ok())
             .unwrap_or_default();
 
-        let window = new_window(app_state, &attrs, &macos_attrs, mtm)
+        let window_type = attrs.window_type();
+        let is_popup = matches!(window_type, WindowType::Popup);
+        let is_dialog = matches!(window_type, WindowType::Dialog);
+        // A modal dialog is presented as a sheet on its parent, which AppKit places itself.
+        let is_modal = is_dialog && attrs.modal;
+        let auto_placed = is_popup || attrs.positioner.is_some();
+        let anchored = auto_placed || (is_dialog && !is_modal);
+        if is_dialog {
+            // A dialog can't be minimized independently of its parent.
+            attrs.enabled_buttons.remove(WindowButtons::MINIMIZE);
+        }
+        if is_popup {
+            // A popup is an undecorated, non-activating panel with no titlebar buttons. Model it
+            // as such so it flows through the existing borderless + panel paths in `new_window`
+            // instead of needing dedicated branches.
+            attrs.decorations = false;
+            attrs.enabled_buttons = WindowButtons::empty();
+            // Unless grab_keyboard is requested, use a non-activating panel so the popup doesn't
+            // steal keyboard focus from the parent window.
+            if !attrs.active {
+                macos_attrs.panel = true;
+            }
+        }
+
+        let (window, view) = new_window(app_state, &attrs, &macos_attrs, anchored, mtm)
             .ok_or_else(|| os_error!("couldn't create `NSWindow`"))?;
 
+        let mut parent_window = None;
         match attrs.parent_window() {
             Some(rwh_06::RawWindowHandle::AppKit(handle)) => {
                 // SAFETY: Caller ensures the pointer is valid or NULL
@@ -775,14 +966,25 @@ impl WindowDelegate {
                     .window()
                     .ok_or_else(|| os_error!("parent view should be installed in a window"))?;
 
-                // SAFETY: We know that there are no parent -> child -> parent cycles since the only
-                // place in `winit` where we allow making a window a child window is
-                // right here, just after it's been created.
-                unsafe { parent.addChildWindow_ordered(&window, NSWindowOrderingMode::Above) };
+                // A modal dialog is presented as a sheet instead, once it is shown.
+                if !is_modal {
+                    // SAFETY: We know that there are no parent -> child -> parent cycles since the
+                    // only place in `winit` where we allow making a window a child window is
+                    // right here, just after it's been created.
+                    unsafe { parent.addChildWindow_ordered(&window, NSWindowOrderingMode::Above) };
+                }
+                parent_window = Some(parent);
             },
             Some(raw) => panic!("invalid raw window handle {raw:?} on macOS"),
+            None if is_popup => {
+                return Err(InvalidInput::new("a popup window requires a parent window").into());
+            },
+            None if is_dialog => {
+                return Err(InvalidInput::new("a dialog requires a parent window").into());
+            },
             None => (),
         }
+        let modal_parent = parent_window.clone().filter(|_| is_modal);
 
         let surface_resize_increments = match attrs
             .surface_resize_increments
@@ -803,6 +1005,10 @@ impl WindowDelegate {
         let delegate = mtm.alloc().set_ivars(State {
             app_state: Rc::clone(app_state),
             window: window.retain(),
+            view,
+            #[cfg(not(feature = "private-apple-apis"))]
+            blur_view: RefCell::new(None),
+            blur_material: Cell::new(macos_attrs.blur_material),
             previous_position: Cell::new(flip_window_screen_coordinates(window.frame())),
             previous_scale_factor: Cell::new(scale_factor),
             surface_resize_increments: Cell::new(surface_resize_increments),
@@ -818,10 +1024,32 @@ impl WindowDelegate {
             is_simple_fullscreen: Cell::new(false),
             saved_style: Cell::new(None),
             is_borderless_game: Cell::new(macos_attrs.borderless_game),
+            window_type,
+            anchored,
+            auto_placed,
+            positioner: RefCell::new(attrs.positioner.unwrap_or_default()),
+            modal_parent,
+            sheet_begun: Cell::new(false),
         });
         let delegate: Retained<WindowDelegate> = unsafe { msg_send![super(delegate), init] };
 
         window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+
+        let drag_types = unsafe {
+            // Advertize support for the set of types which correspond to variants of `TypeHint`.
+            // If the user wants to support other pasteboard types which don't have a cross-platform
+            // equivalent, they can downcast the window and manually call `registerForDraggedTypes`
+            // themselves.
+            NSArray::from_slice(&[
+                NSPasteboardTypeFileURL,
+                NSPasteboardTypeHTML,
+                NSPasteboardTypePNG,
+                NSPasteboardTypeSound,
+                NSPasteboardTypeString,
+                NSPasteboardTypeTIFF,
+            ])
+        };
+        window.registerForDraggedTypes(&drag_types);
 
         // Listen for theme change event.
         //
@@ -848,6 +1076,25 @@ impl WindowDelegate {
 
         delegate.set_window_level(attrs.window_level);
 
+        // An anchored window's position is relative to the parent window, and the parent is
+        // only attached above, so apply the (translated) position now. Default to the parent's
+        // content top-left when no position was given, or center a dialog over its parent.
+        if anchored {
+            let position = attrs.position.unwrap_or_else(|| match &parent_window {
+                Some(parent) if is_dialog => {
+                    let parent_size = parent.contentRectForFrameRect(parent.frame()).size;
+                    let size = window.frame().size;
+                    LogicalPosition::new(
+                        (parent_size.width - size.width) / 2.0,
+                        (parent_size.height - size.height) / 2.0,
+                    )
+                    .into()
+                },
+                _ => LogicalPosition::new(0.0, 0.0).into(),
+            });
+            delegate.set_outer_position(position);
+        }
+
         delegate.set_cursor(attrs.cursor);
 
         // Set fullscreen mode after we setup everything
@@ -857,7 +1104,9 @@ impl WindowDelegate {
         // state, since otherwise we'll briefly see the window at normal size
         // before it transitions.
         if attrs.visible {
-            if attrs.active {
+            if delegate.ivars().modal_parent.is_some() {
+                delegate.begin_modal_sheet();
+            } else if attrs.active {
                 // Tightly linked with `app_state::window_activation_hack`
                 window.makeKeyAndOrderFront(None);
             } else {
@@ -872,10 +1121,8 @@ impl WindowDelegate {
         Ok(delegate)
     }
 
-    #[track_caller]
     pub(super) fn view(&self) -> Retained<WinitView> {
-        // The view inside WinitWindow should always be set and be `WinitView`.
-        self.window().contentView().unwrap().downcast().unwrap()
+        self.ivars().view.clone()
     }
 
     #[track_caller]
@@ -895,13 +1142,24 @@ impl WindowDelegate {
         });
     }
 
+    fn defer_if_handling_event(&self, f: impl FnOnce(Retained<Self>) + 'static) -> bool {
+        // AppKit state transitions such as zoom/fullscreen can synchronously run resize/display
+        // callbacks. Starting them from inside a winit event callback prevents those callbacks
+        // from being delivered immediately, so defer the transition to the next run-loop turn.
+        if !self.ivars().app_state.is_handling_event() {
+            return false;
+        }
+
+        let mtm = MainThreadMarker::from(self);
+        let this = self.retain();
+        MainRunLoop::get(mtm).queue_closure(move || f(this));
+        true
+    }
+
     fn handle_scale_factor_changed(&self, scale_factor: CGFloat) {
         let window = self.window();
 
-        let content_size = window.contentRectForFrameRect(window.frame()).size;
-        let content_size = LogicalSize::new(content_size.width, content_size.height);
-
-        let suggested_size = content_size.to_physical(scale_factor);
+        let suggested_size = self.view().surface_size();
         let new_surface_size = Arc::new(Mutex::new(suggested_size));
         self.queue_event(WindowEvent::ScaleFactorChanged {
             scale_factor,
@@ -915,7 +1173,7 @@ impl WindowDelegate {
             let size = NSSize::new(logical_size.width, logical_size.height);
             window.setContentSize(size);
         }
-        self.queue_event(WindowEvent::SurfaceResized(physical_size));
+        self.view().surface_resized();
     }
 
     fn emit_move_event(&self) {
@@ -959,20 +1217,94 @@ impl WindowDelegate {
     }
 
     pub fn set_blur(&self, blur: bool) {
-        // NOTE: in general we want to specify the blur radius, but the choice of 80
-        // should be a reasonable default.
-        let radius = if blur { 80 } else { 0 };
-        let window_number = self.window().windowNumber();
-        unsafe {
-            ffi::CGSSetWindowBackgroundBlurRadius(
-                ffi::CGSMainConnectionID(),
-                window_number,
-                radius,
+        #[cfg(feature = "private-apple-apis")]
+        {
+            #[link(name = "CoreGraphics", kind = "framework")]
+            unsafe extern "C" {
+                // Wildly used private APIs; Apple uses them for their Terminal.app.
+                pub fn CGSMainConnectionID() -> *mut objc2::runtime::AnyObject;
+                pub fn CGSSetWindowBackgroundBlurRadius(
+                    connection_id: *mut objc2::runtime::AnyObject,
+                    window_id: objc2_foundation::NSInteger,
+                    radius: i64,
+                ) -> i32;
+            }
+
+            // NOTE: in general we want to specify the blur radius, but the choice of 80
+            // should be a reasonable default.
+            let radius = if blur { 80 } else { 0 };
+            let window_number = self.window().windowNumber();
+            unsafe {
+                CGSSetWindowBackgroundBlurRadius(CGSMainConnectionID(), window_number, radius)
+            };
+        }
+
+        #[cfg(not(feature = "private-apple-apis"))]
+        {
+            if !blur {
+                let installed = self.ivars().blur_view.borrow_mut().take();
+                if let Some(installed) = installed {
+                    installed.removeFromSuperview();
+                }
+                return;
+            }
+
+            if self.ivars().blur_view.borrow().is_some() {
+                return;
+            }
+
+            let mtm = MainThreadMarker::from(self);
+            let view = self.view();
+            let content_view =
+                self.window().contentView().expect("window always has a content view");
+
+            let new_blur_view = NSVisualEffectView::new(mtm);
+            new_blur_view.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+            new_blur_view.setState(NSVisualEffectState::Active);
+            if let Some(material) = ns_visual_effect_material(self.ivars().blur_material.get()) {
+                new_blur_view.setMaterial(material);
+            }
+            new_blur_view.setFrame(content_view.bounds());
+            new_blur_view.setAutoresizingMask(
+                NSAutoresizingMaskOptions::ViewWidthSizable
+                    | NSAutoresizingMaskOptions::ViewHeightSizable,
             );
+            content_view.addSubview_positioned_relativeTo(
+                &new_blur_view,
+                NSWindowOrderingMode::Below,
+                Some(&view),
+            );
+
+            *self.ivars().blur_view.borrow_mut() = Some(new_blur_view);
+        }
+    }
+
+    /// Presents this modal dialog as a sheet on its parent, unless it already is.
+    fn begin_modal_sheet(&self) {
+        let Some(parent) = &self.ivars().modal_parent else { return };
+        if !self.ivars().sheet_begun.replace(true) {
+            parent.beginSheet_completionHandler(self.window(), None);
+        }
+    }
+
+    /// Dismisses this modal dialog's sheet, if it is presented or queued. This must happen before
+    /// the window is closed, otherwise the parent is left believing it still has a sheet attached,
+    /// or presents the closed window once the sheet in front of it is dismissed.
+    pub(crate) fn end_modal_sheet(&self) {
+        let Some(parent) = &self.ivars().modal_parent else { return };
+        if self.ivars().sheet_begun.replace(false) {
+            parent.endSheet(self.window());
         }
     }
 
     pub fn set_visible(&self, visible: bool) {
+        if self.ivars().modal_parent.is_some() {
+            match visible {
+                true => self.begin_modal_sheet(),
+                false => self.end_modal_sheet(),
+            }
+            return;
+        }
         match visible {
             true => self.window().makeKeyAndOrderFront(None),
             false => self.window().orderOut(None),
@@ -993,7 +1325,9 @@ impl WindowDelegate {
 
     pub fn outer_position(&self) -> Result<PhysicalPosition<i32>, RequestError> {
         let position = flip_window_screen_coordinates(self.window().frame());
-        Ok(LogicalPosition::new(position.x, position.y).to_physical(self.scale_factor()))
+        let position = self
+            .translate_anchored_position_to_parent(LogicalPosition::new(position.x, position.y));
+        Ok(position.to_physical(self.scale_factor()))
     }
 
     pub fn surface_position(&self) -> PhysicalPosition<i32> {
@@ -1017,6 +1351,7 @@ impl WindowDelegate {
 
     pub fn set_outer_position(&self, position: Position) {
         let position = position.to_logical(self.scale_factor());
+        let position = self.translate_anchored_position(position);
         let point = flip_window_screen_coordinates(NSRect::new(
             NSPoint::new(position.x, position.y),
             self.window().frame().size,
@@ -1024,11 +1359,132 @@ impl WindowDelegate {
         self.window().setFrameOrigin(point);
     }
 
+    /// Anchored windows receive their position relative to the top-left of the parent window's
+    /// content area (matching the Win32 and Wayland backends). macOS positions windows
+    /// in global screen coordinates, so add the parent content area's origin.
+    fn translate_anchored_position(&self, position: LogicalPosition<f64>) -> LogicalPosition<f64> {
+        if !self.ivars().anchored {
+            return position;
+        }
+        let Some(parent) = self.window().parentWindow() else {
+            return position;
+        };
+        let parent_origin =
+            flip_window_screen_coordinates(parent.contentRectForFrameRect(parent.frame()));
+        LogicalPosition::new(parent_origin.x + position.x, parent_origin.y + position.y)
+    }
+
+    /// Inverse of [`Self::translate_anchored_position`]. Anchored windows report their position
+    /// relative to the top-left of the parent window's content area (matching the
+    /// Win32 and Wayland backends), so subtract the parent content area's origin from
+    /// the global screen coordinates. Non-anchored windows are returned unchanged.
+    fn translate_anchored_position_to_parent(
+        &self,
+        position: LogicalPosition<f64>,
+    ) -> LogicalPosition<f64> {
+        if !self.ivars().anchored {
+            return position;
+        }
+        let Some(parent) = self.window().parentWindow() else {
+            return position;
+        };
+        let parent_origin =
+            flip_window_screen_coordinates(parent.contentRectForFrameRect(parent.frame()));
+        LogicalPosition::new(position.x - parent_origin.x, position.y - parent_origin.y)
+    }
+
+    /// The parent window's content area origin, in global (Winit, top-left/y-down) screen
+    /// coordinates. `None` if this window isn't anchored, or it has no parent.
+    pub fn parent_content_origin(&self) -> Option<LogicalPosition<f64>> {
+        if !self.ivars().anchored {
+            return None;
+        }
+        let parent = self.window().parentWindow()?;
+        let origin = flip_window_screen_coordinates(parent.contentRectForFrameRect(parent.frame()));
+        Some(LogicalPosition::new(origin.x, origin.y))
+    }
+
+    pub fn window_type(&self) -> WindowType {
+        self.ivars().window_type
+    }
+
+    pub fn popup_positioner(&self) -> WindowPositioner {
+        *self.ivars().positioner.borrow()
+    }
+
+    pub fn set_popup_positioner(&self, positioner: WindowPositioner) {
+        *self.ivars().positioner.borrow_mut() = positioner;
+        self.reposition();
+    }
+
+    /// Recomputes this window's position (and, if constrained, its size) from its positioner
+    /// state, using [`winit_common::positioner::place_window`], and applies the result. No-op if
+    /// this window isn't anchored. If it has no parent, the positioner is resolved relative to
+    /// the screen instead of the parent's content area.
+    pub(crate) fn reposition(&self) {
+        if !self.ivars().auto_placed {
+            return;
+        }
+
+        let positioner = *self.ivars().positioner.borrow();
+
+        let parent_origin = self.parent_content_origin().unwrap_or_default();
+
+        let Some(monitor) = self.current_monitor() else { return };
+        // Clip to the monitor's work area rather than its full bounds, so anchored popups don't
+        // get placed underneath the menu bar or the Dock.
+        let Some((work_area_position, work_area_size)) = monitor.work_area() else { return };
+
+        let scale_factor = self.scale_factor();
+
+        // The anchor rect's position is relative to the parent's content area, and
+        // `set_outer_position` re-adds the parent's screen origin for anchored windows (see
+        // `translate_anchored_position`). To stay in the same coordinate space, the clip region
+        // also needs to be expressed relative to the parent's content area.
+        let work_area_position = work_area_position.to_logical::<f64>(scale_factor);
+        let clip_position = LogicalPosition::new(
+            work_area_position.x - parent_origin.x,
+            work_area_position.y - parent_origin.y,
+        );
+        let clip_size = work_area_size.to_logical::<f64>(scale_factor);
+
+        let current_outer_size = self.outer_size().to_logical::<f64>(scale_factor);
+
+        let (origin, new_outer_size) =
+            place_window(&positioner, scale_factor, current_outer_size, (clip_position, clip_size));
+
+        self.set_outer_position(Position::Logical(origin));
+        if new_outer_size != current_outer_size {
+            // `place_window` positions the window by its outer/frame corner, so it operates on
+            // the outer size; convert back to the surface (content) size that
+            // `request_surface_size` expects, via AppKit's frame/content rect conversion.
+            let frame = NSRect::new(
+                NSPoint::new(0.0, 0.0),
+                NSSize::new(new_outer_size.width, new_outer_size.height),
+            );
+            let content_size = self.window().contentRectForFrameRect(frame).size;
+            let content_size = LogicalSize::new(content_size.width, content_size.height);
+            let _ = self.request_surface_size(Size::Logical(content_size));
+        }
+    }
+
+    /// Repositions any anchored children owned by this window. AppKit's `addChildWindow:ordered:`
+    /// only manages ordering and visibility for child windows -- it doesn't keep their position
+    /// in sync with the parent -- so this has to be done manually whenever this window moves.
+    fn reposition_child_windows(&self) {
+        let Some(children) = self.window().childWindows() else { return };
+        for child in children.iter() {
+            let Some(child_delegate) = child.delegate() else { continue };
+            let Ok(child_delegate) = child_delegate.downcast::<WindowDelegate>() else { continue };
+            if child_delegate.ivars().auto_placed {
+                child_delegate.reposition();
+            }
+        }
+    }
+
     #[inline]
     pub fn surface_size(&self) -> PhysicalSize<u32> {
-        let content_rect = self.window().contentRectForFrameRect(self.window().frame());
-        let logical = LogicalSize::new(content_rect.size.width, content_rect.size.height);
-        logical.to_physical(self.scale_factor())
+        self.view().surface_size()
     }
 
     #[inline]
@@ -1285,8 +1741,9 @@ impl WindowDelegate {
     #[inline]
     pub fn drag_window(&self) -> Result<(), RequestError> {
         let mtm = MainThreadMarker::from(self);
-        let event =
-            NSApplication::sharedApplication(mtm).currentEvent().ok_or(RequestError::Ignored)?;
+        let event = NSApplication::sharedApplication(mtm)
+            .currentEvent()
+            .expect("could not find current event");
         self.window().performWindowDragWithEvent(&event);
         Ok(())
     }
@@ -1305,6 +1762,12 @@ impl WindowDelegate {
     }
 
     pub(crate) fn is_zoomed(&self) -> bool {
+        // The temporary style mask below resizes a borderless popup's content view,
+        // which emits `SurfaceResized` on every query.
+        if self.window_type() == WindowType::Popup {
+            return false;
+        }
+
         // because `isZoomed` doesn't work if the window's borderless,
         // we make it resizable temporarily.
         let curr_mask = self.window().styleMask();
@@ -1369,6 +1832,10 @@ impl WindowDelegate {
 
     #[inline]
     pub fn set_maximized(&self, maximized: bool) {
+        if self.defer_if_handling_event(move |this| this.set_maximized(maximized)) {
+            return;
+        }
+
         let mtm = MainThreadMarker::from(self);
         let is_zoomed = self.is_zoomed();
         if is_zoomed == maximized {
@@ -1414,10 +1881,21 @@ impl WindowDelegate {
 
     #[inline]
     pub(crate) fn set_fullscreen(&self, fullscreen: Option<Fullscreen>) {
-        let mtm = MainThreadMarker::from(self);
-        let app = NSApplication::sharedApplication(mtm);
-
         if self.ivars().is_simple_fullscreen.get() {
+            return;
+        }
+        if fullscreen.is_some()
+            && self
+                .window()
+                .collectionBehavior()
+                .contains(NSWindowCollectionBehavior::FullScreenAuxiliary)
+        {
+            // `toggleFullScreen:` is silently ignored on such windows, which would leave our
+            // internal fullscreen state out of sync, so bail out early instead.
+            warn!(
+                "cannot fullscreen a window marked as fullscreen auxiliary; call \
+                 `set_fullscreen_auxiliary(false)` first"
+            );
             return;
         }
         if self.ivars().in_fullscreen_transition.get() {
@@ -1431,6 +1909,18 @@ impl WindowDelegate {
             return;
         }
 
+        if !self.ivars().initial_fullscreen.get()
+            && self.defer_if_handling_event({
+                let fullscreen = fullscreen.clone();
+                move |this| this.set_fullscreen(fullscreen)
+            })
+        {
+            return;
+        }
+
+        let mtm = MainThreadMarker::from(self);
+        let app = NSApplication::sharedApplication(mtm);
+
         // If the fullscreen is on a different monitor, we must move the window
         // to that monitor before we toggle fullscreen (as `toggleFullScreen`
         // does not take a screen parameter, but uses the current screen)
@@ -1440,7 +1930,7 @@ impl WindowDelegate {
                     let monitor = monitor.cast_ref::<MonitorHandle>().unwrap();
                     monitor.ns_screen(mtm)
                 },
-                Fullscreen::Borderless(None) => {
+                _ => {
                     if let Some(monitor) = self.current_monitor_inner() {
                         monitor.ns_screen(mtm)
                     } else {
@@ -1534,7 +2024,7 @@ impl WindowDelegate {
         }
 
         match (old_fullscreen, fullscreen) {
-            (None, Some(fullscreen)) => {
+            (None, Some(_)) => {
                 // `toggleFullScreen` doesn't work if the `StyleMask` is none, so we
                 // set a normal style temporarily. The previous state will be
                 // restored in `WindowDelegate::window_did_exit_fullscreen`.
@@ -1543,16 +2033,6 @@ impl WindowDelegate {
                 if !curr_mask.contains(required) {
                     self.set_style_mask(required);
                     self.ivars().saved_style.set(Some(curr_mask));
-                }
-
-                // In borderless games, we want to disable the dock and menu bar
-                // by setting the presentation options. We do this here rather than in
-                // `window:willUseFullScreenPresentationOptions` because for some reason
-                // the menu bar remains interactable despite being hidden.
-                if self.is_borderless_game() && matches!(fullscreen, Fullscreen::Borderless(_)) {
-                    let presentation_options = NSApplicationPresentationOptions::HideDock
-                        | NSApplicationPresentationOptions::HideMenuBar;
-                    app.setPresentationOptions(presentation_options);
                 }
 
                 toggle_fullscreen(self.window());
@@ -1606,7 +2086,8 @@ impl WindowDelegate {
 
     #[inline]
     pub fn set_decorations(&self, decorations: bool) {
-        if decorations == self.ivars().decorations.get() {
+        if self.window_type() == WindowType::Popup || decorations == self.ivars().decorations.get()
+        {
             return;
         }
 
@@ -1682,7 +2163,7 @@ impl WindowDelegate {
                 if current_caps.is_some() {
                     return Err(ImeRequestError::AlreadyEnabled);
                 }
-                self.view().set_ime_allowed(Some(capabilities));
+                self.view().enable_ime(capabilities);
                 request_data
             },
             ImeRequest::Update(request_data) => {
@@ -1692,9 +2173,10 @@ impl WindowDelegate {
                 request_data
             },
             ImeRequest::Disable => {
-                self.view().set_ime_allowed(None);
+                self.view().disable_ime();
                 return Ok(());
             },
+            _ => return Err(ImeRequestError::NotSupported),
         };
 
         if let Some((spot, size)) = request_data.cursor_area {
@@ -1846,6 +2328,36 @@ fn restore_and_release_display(monitor: &MonitorHandle) {
     }
 }
 
+#[cfg(not(feature = "private-apple-apis"))]
+fn ns_visual_effect_material(material: BlurMaterial) -> Option<NSVisualEffectMaterial> {
+    match material {
+        BlurMaterial::Titlebar => Some(NSVisualEffectMaterial::Titlebar),
+        BlurMaterial::Selection => Some(NSVisualEffectMaterial::Selection),
+        BlurMaterial::Menu => available!(macos = 10.11).then_some(NSVisualEffectMaterial::Menu),
+        BlurMaterial::Popover => {
+            available!(macos = 10.11).then_some(NSVisualEffectMaterial::Popover)
+        },
+        BlurMaterial::Sidebar => {
+            available!(macos = 10.11).then_some(NSVisualEffectMaterial::Sidebar)
+        },
+        BlurMaterial::HeaderView => {
+            available!(macos = 10.14).then_some(NSVisualEffectMaterial::HeaderView)
+        },
+        BlurMaterial::FullScreenUI => {
+            available!(macos = 10.14).then_some(NSVisualEffectMaterial::FullScreenUI)
+        },
+        BlurMaterial::HudWindow => {
+            available!(macos = 10.14).then_some(NSVisualEffectMaterial::HUDWindow)
+        },
+        BlurMaterial::ToolTip => {
+            available!(macos = 10.14).then_some(NSVisualEffectMaterial::ToolTip)
+        },
+        BlurMaterial::UnderWindowBackground => {
+            available!(macos = 10.14).then_some(NSVisualEffectMaterial::UnderWindowBackground)
+        },
+    }
+}
+
 impl WindowExtMacOS for WindowDelegate {
     #[inline]
     fn simple_fullscreen(&self) -> bool {
@@ -1970,12 +2482,11 @@ impl WindowExtMacOS for WindowDelegate {
             tracing::warn!("window tab groups are only available on macOS 10.13+");
             return;
         }
-        if let Some(group) = self.window().tabGroup() {
-            if let Some(windows) = self.window().tabbedWindows() {
-                if index < windows.len() {
-                    group.setSelectedWindow(Some(&windows.objectAtIndex(index)));
-                }
-            }
+        if let Some(group) = self.window().tabGroup()
+            && let Some(windows) = self.window().tabbedWindows()
+            && index < windows.len()
+        {
+            group.setSelectedWindow(Some(&windows.objectAtIndex(index)));
         }
     }
 
@@ -1994,6 +2505,21 @@ impl WindowExtMacOS for WindowDelegate {
 
     fn set_option_as_alt(&self, option_as_alt: OptionAsAlt) {
         self.view().set_option_as_alt(option_as_alt);
+    }
+
+    fn set_blur_material(&self, blur_material: BlurMaterial) {
+        self.ivars().blur_material.set(blur_material);
+
+        #[cfg(not(feature = "private-apple-apis"))]
+        if let Some(blur_view) = self.ivars().blur_view.borrow().as_ref()
+            && let Some(material) = ns_visual_effect_material(blur_material)
+        {
+            blur_view.setMaterial(material);
+        }
+    }
+
+    fn blur_material(&self) -> BlurMaterial {
+        self.ivars().blur_material.get()
     }
 
     fn option_as_alt(&self) -> OptionAsAlt {
@@ -2028,6 +2554,24 @@ impl WindowExtMacOS for WindowDelegate {
         let window = self.window();
 
         window.toolbar().is_some() && window.toolbarStyle() == NSWindowToolbarStyle::Unified
+    }
+
+    #[inline]
+    fn set_fullscreen_auxiliary(&self, fullscreen_auxiliary: bool) {
+        let window = self.window();
+        let behavior = window.collectionBehavior();
+        if fullscreen_auxiliary {
+            window
+                .setCollectionBehavior(behavior | NSWindowCollectionBehavior::FullScreenAuxiliary);
+        } else {
+            window
+                .setCollectionBehavior(behavior - NSWindowCollectionBehavior::FullScreenAuxiliary);
+        }
+    }
+
+    #[inline]
+    fn fullscreen_auxiliary(&self) -> bool {
+        self.window().collectionBehavior().contains(NSWindowCollectionBehavior::FullScreenAuxiliary)
     }
 }
 

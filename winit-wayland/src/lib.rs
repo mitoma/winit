@@ -14,14 +14,21 @@
 //! * `wayland-csd-adwaita-crossfont`.
 //! * `wayland-csd-adwaita-notitle`.
 //! * `wayland-csd-adwaita-notitlebar`.
+
+#![allow(clippy::mutable_key_type)]
+#![warn(clippy::exhaustive_enums)]
+
 use std::ffi::c_void;
+use std::hash::BuildHasher;
 use std::ptr::NonNull;
 
 use dpi::{LogicalSize, PhysicalSize};
 use sctk::reexports::client::Proxy;
+use sctk::reexports::client::backend::ObjectId;
 use sctk::reexports::client::protocol::wl_surface::WlSurface;
 use sctk::shm::slot::{Buffer, CreateBufferError, SlotPool};
 use wayland_client::protocol::wl_shm::Format;
+use winit_core::data_transfer::DataTransferId;
 use winit_core::event_loop::ActiveEventLoop as CoreActiveEventLoop;
 use winit_core::window::{
     ActivationToken, PlatformWindowAttributes, Window as CoreWindow, WindowId,
@@ -31,15 +38,21 @@ macro_rules! os_error {
     ($error:expr) => {{ winit_core::error::OsError::new(line!(), file!(), $error) }};
 }
 
+mod data_transfer;
+mod dialog;
 mod event_loop;
 mod output;
+mod popup;
 mod seat;
 mod state;
 mod types;
 mod window;
 
+pub use self::data_transfer::{DataOffer, DragSource, MimeData, MimeType};
 pub use self::event_loop::{ActiveEventLoop, EventLoop};
+pub use self::popup::Popup;
 pub use self::window::Window;
+use crate::dialog::Dialog;
 
 /// Additional methods on [`ActiveEventLoop`] that are specific to Wayland.
 pub trait ActiveEventLoopExtWayland {
@@ -83,7 +96,10 @@ pub trait WindowExtWayland {
 impl WindowExtWayland for dyn CoreWindow + '_ {
     #[inline]
     fn xdg_toplevel(&self) -> Option<NonNull<c_void>> {
-        self.cast_ref::<Window>()?.xdg_toplevel()
+        if let Some(window) = self.cast_ref::<Window>() {
+            return window.xdg_toplevel();
+        }
+        self.cast_ref::<Dialog>()?.xdg_toplevel()
     }
 }
 
@@ -115,6 +131,11 @@ impl WindowAttributesWayland {
         self
     }
 
+    /// Sets an activation token to use when creating the window.
+    ///
+    /// The activation token allows the compositor to grant focus to the new window,
+    /// overriding focus-stealing prevention. Obtain a token via
+    /// [`Window::request_activation_token`].
     #[inline]
     pub fn with_activation_token(mut self, token: ActivationToken) -> Self {
         self.activation_token = Some(token);
@@ -146,6 +167,17 @@ fn make_wid(surface: &WlSurface) -> WindowId {
     WindowId::from_raw(surface.id().as_ptr() as usize)
 }
 
+/// Create a `DataTransferId` for the given data device and serial.
+///
+/// It's currently unclear if this will result in the same ID when transferring to the same
+/// application.
+#[inline]
+fn make_data_transfer_id(data_device_id: ObjectId, serial: u32) -> DataTransferId {
+    const BUILD_HASHER: foldhash::fast::FixedState = foldhash::fast::FixedState::with_seed(0);
+
+    DataTransferId::from_raw(BUILD_HASHER.hash_one((data_device_id, serial)) as i64)
+}
+
 /// The default routine does floor, but we need round on Wayland.
 fn logical_to_physical_rounded(size: LogicalSize<u32>, scale_factor: f64) -> PhysicalSize<u32> {
     let width = size.width as f64 * scale_factor;
@@ -163,15 +195,16 @@ fn image_to_buffer(
 ) -> Result<Buffer, CreateBufferError> {
     let (buffer, canvas) = pool.create_buffer(width, height, 4 * width, format)?;
 
-    for (canvas_chunk, rgba) in canvas.chunks_exact_mut(4).zip(data.chunks_exact(4)) {
+    let data_chunks = data.as_chunks::<4>();
+    let canvas_chunks = canvas.as_chunks_mut::<4>();
+    for (canvas_chunk, rgba) in canvas_chunks.0.iter_mut().zip(data_chunks.0.iter()) {
         // Alpha in buffer is premultiplied.
         let alpha = rgba[3] as f32 / 255.;
         let r = (rgba[0] as f32 * alpha) as u32;
         let g = (rgba[1] as f32 * alpha) as u32;
         let b = (rgba[2] as f32 * alpha) as u32;
         let color = ((rgba[3] as u32) << 24) + (r << 16) + (g << 8) + b;
-        let array: &mut [u8; 4] = canvas_chunk.try_into().unwrap();
-        *array = color.to_le_bytes();
+        *canvas_chunk = color.to_le_bytes();
     }
 
     Ok(buffer)

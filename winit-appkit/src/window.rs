@@ -8,13 +8,14 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2::{MainThreadMarker, Message, define_class};
 use objc2_app_kit::{NSPanel, NSResponder, NSWindow};
 use objc2_foundation::NSObject;
+use tracing::trace_span;
 use winit_core::cursor::Cursor;
-use winit_core::error::RequestError;
+use winit_core::error::{CreateWindowError, RequestError};
 use winit_core::icon::Icon;
 use winit_core::monitor::{Fullscreen, MonitorHandle as CoreMonitorHandle};
 use winit_core::window::{
     ImeCapabilities, ImeRequest, ImeRequestError, Theme, UserAttentionType, Window as CoreWindow,
-    WindowAttributes, WindowButtons, WindowId, WindowLevel,
+    WindowAttributes, WindowButtons, WindowId, WindowLevel, WindowPositioner, WindowType,
 };
 
 use super::event_loop::ActiveEventLoop;
@@ -31,14 +32,24 @@ impl Window {
     pub(crate) fn new(
         window_target: &ActiveEventLoop,
         attributes: WindowAttributes,
-    ) -> Result<Self, RequestError> {
+    ) -> Result<Self, CreateWindowError> {
         let mtm = window_target.mtm;
         let delegate =
             autoreleasepool(|_| WindowDelegate::new(&window_target.app_state, attributes, mtm))?;
-        Ok(Window {
+        window_target.app_state.register_window(&delegate, mtm);
+        let window = Window {
             window: MainThreadBound::new(delegate.window().retain(), mtm),
             delegate: MainThreadBound::new(delegate, mtm),
-        })
+        };
+        window.reposition();
+        Ok(window)
+    }
+
+    /// Recomputes this window's position (and, if constrained, its size) from its positioner
+    /// state, using [`winit_common::positioner::place_window`], and applies the result. No-op if
+    /// this window isn't anchored, or if it has no parent.
+    fn reposition(&self) {
+        self.maybe_wait_on_main(|delegate| delegate.reposition());
     }
 
     pub(crate) fn maybe_wait_on_main<R: Send>(
@@ -74,6 +85,7 @@ impl Drop for Window {
             self.set_fullscreen(None);
         }
 
+        self.maybe_wait_on_main(|delegate| delegate.end_modal_sheet());
         self.window.get_on_main(|window| autoreleasepool(|_| window.close()))
     }
 }
@@ -93,6 +105,18 @@ impl rwh_06::HasWindowHandle for Window {
 }
 
 impl CoreWindow for Window {
+    fn window_type(&self) -> WindowType {
+        self.maybe_wait_on_main(|delegate| delegate.window_type())
+    }
+
+    fn positioner(&self) -> WindowPositioner {
+        self.maybe_wait_on_main(|delegate| delegate.popup_positioner())
+    }
+
+    fn set_positioner(&self, positioner: WindowPositioner) {
+        self.maybe_wait_on_main(|delegate| delegate.set_popup_positioner(positioner));
+    }
+
     fn id(&self) -> winit_core::window::WindowId {
         self.maybe_wait_on_main(|delegate| delegate.id())
     }
@@ -350,13 +374,13 @@ define_class!(
     impl WinitWindow {
         #[unsafe(method(canBecomeMainWindow))]
         fn can_become_main_window(&self) -> bool {
-            trace_scope!("canBecomeMainWindow");
+            let _entered = trace_span!("canBecomeMainWindow").entered();
             true
         }
 
         #[unsafe(method(canBecomeKeyWindow))]
         fn can_become_key_window(&self) -> bool {
-            trace_scope!("canBecomeKeyWindow");
+            let _entered = trace_span!("canBecomeKeyWindow").entered();
             true
         }
     }
@@ -374,7 +398,7 @@ define_class!(
         // it doesn't if window doesn't have NSWindowStyleMask::Titled
         #[unsafe(method(canBecomeKeyWindow))]
         fn can_become_key_window(&self) -> bool {
-            trace_scope!("canBecomeKeyWindow");
+            let _entered = trace_span!("canBecomeKeyWindow").entered();
             true
         }
     }

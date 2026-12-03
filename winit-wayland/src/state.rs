@@ -1,10 +1,13 @@
 use std::cell::RefCell;
+use std::mem;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
-use ahash::AHashMap;
+use foldhash::HashMap;
 use sctk::compositor::{CompositorHandler, CompositorState};
+use sctk::data_device_manager::DataDeviceManagerState;
 use sctk::output::{OutputHandler, OutputState};
+use sctk::primary_selection::PrimarySelectionManagerState;
 use sctk::reexports::calloop::LoopHandle;
 use sctk::reexports::client::backend::ObjectId;
 use sctk::reexports::client::globals::GlobalList;
@@ -16,6 +19,8 @@ use sctk::seat::SeatState;
 use sctk::seat::pointer::ThemedPointer;
 use sctk::shell::WaylandSurface;
 use sctk::shell::xdg::XdgShell;
+use sctk::shell::xdg::dialog::DialogHandler;
+use sctk::shell::xdg::popup::{Popup as XdgPopup, PopupConfigure, PopupHandler};
 use sctk::shell::xdg::window::{Window, WindowConfigure, WindowHandler};
 use sctk::shm::slot::SlotPool;
 use sctk::shm::{Shm, ShmHandler};
@@ -23,19 +28,21 @@ use sctk::subcompositor::SubcompositorState;
 use winit_core::error::OsError;
 
 use crate::WindowId;
+use crate::data_transfer::DataTransferState;
 use crate::event_loop::sink::EventSink;
 use crate::output::MonitorHandle;
 use crate::seat::{
     PointerConstraintsState, PointerGesturesState, RelativePointerState, TextInputState,
     WinitPointerData, WinitPointerDataExt, WinitSeatState,
 };
-use crate::types::kwin_blur::KWinBlurManager;
+use crate::types::bgr_effects::BgrEffectManager;
 use crate::types::wp_fractional_scaling::FractionalScalingManager;
 use crate::types::wp_tablet_input_v2::TabletManager;
 use crate::types::wp_viewporter::ViewporterState;
 use crate::types::xdg_activation::XdgActivationState;
 use crate::types::xdg_toplevel_icon_manager::XdgToplevelIconManagerState;
-use crate::window::{WindowRequests, WindowState};
+use crate::window::WindowState;
+use crate::window::handles::WindowRequests;
 
 /// Winit's Wayland state.
 #[derive(Debug)]
@@ -62,10 +69,10 @@ pub struct WinitState {
     pub xdg_shell: XdgShell,
 
     /// The currently present windows.
-    pub windows: RefCell<AHashMap<WindowId, Arc<Mutex<WindowState>>>>,
+    pub windows: RefCell<HashMap<WindowId, Arc<Mutex<WindowState>>>>,
 
     /// The requests from the `Window` to EventLoop, such as close operations and redraw requests.
-    pub window_requests: RefCell<AHashMap<WindowId, Arc<WindowRequests>>>,
+    pub window_requests: RefCell<HashMap<WindowId, Arc<WindowRequests>>>,
 
     /// The events that were generated directly from the window.
     pub window_events_sink: Arc<Mutex<EventSink>>,
@@ -74,10 +81,10 @@ pub struct WinitState {
     pub window_compositor_updates: Vec<WindowCompositorUpdate>,
 
     /// Currently handled seats.
-    pub seats: AHashMap<ObjectId, WinitSeatState>,
+    pub seats: HashMap<ObjectId, WinitSeatState>,
 
     /// Currently present cursor surfaces.
-    pub pointer_surfaces: AHashMap<ObjectId, Arc<ThemedPointer<WinitPointerData>>>,
+    pub pointer_surfaces: HashMap<ObjectId, Arc<ThemedPointer<WinitPointerData>>>,
 
     /// The state of the text input on the client.
     pub text_input_state: Option<TextInputState>,
@@ -113,11 +120,20 @@ pub struct WinitState {
     /// Viewporter state on the given window.
     pub viewporter_state: Option<ViewporterState>,
 
+    /// Data device manager state on the given window.
+    pub data_device_manager_state: Option<DataDeviceManagerState>,
+
+    /// Primary selection manager state.
+    pub primary_selection_manager_state: Option<PrimarySelectionManagerState>,
+
     /// Fractional scaling manager.
     pub fractional_scaling_manager: Option<FractionalScalingManager>,
 
-    /// KWin blur manager.
-    pub kwin_blur_manager: Option<KWinBlurManager>,
+    /// Blur manager.
+    pub blur_manager: Option<BgrEffectManager>,
+
+    /// Drag-and-drop and clipboard state.
+    pub data_transfer_state: DataTransferState,
 
     /// Loop handle to re-register event sources, such as keyboard repeat.
     pub loop_handle: LoopHandle<'static, Self>,
@@ -128,6 +144,10 @@ pub struct WinitState {
 
     /// Whether the user initiated a wake up.
     pub proxy_wake_up: bool,
+
+    /// The windows destroyed outside of the event loop iteration.
+    /// The event loop must still send `WindowEvent::Destroyed` for them.
+    pub destroyed_windows_outside_event_loop: Vec<WindowId>,
 }
 
 impl WinitState {
@@ -156,7 +176,7 @@ impl WinitState {
 
         let seat_state = SeatState::new(globals, queue_handle);
 
-        let mut seats = AHashMap::default();
+        let mut seats = HashMap::default();
         for seat in seat_state.seats() {
             seats.insert(seat.id(), WinitSeatState::new());
         }
@@ -167,6 +187,20 @@ impl WinitState {
             } else {
                 (None, None)
             };
+
+        let data_device_manager_state = match DataDeviceManagerState::bind(globals, queue_handle) {
+            Ok(state) => Some(state),
+            Err(e) => {
+                tracing::warn!(
+                    "Data device manager not available, clipboard and drag-and-drop disabled: \
+                     {e:?}"
+                );
+                None
+            },
+        };
+
+        let primary_selection_manager_state =
+            PrimarySelectionManagerState::bind(globals, queue_handle).ok();
 
         let shm = Shm::bind(globals, queue_handle).map_err(|err| os_error!(err))?;
         let image_pool = Arc::new(Mutex::new(SlotPool::new(2, &shm).unwrap()));
@@ -191,8 +225,12 @@ impl WinitState {
             window_compositor_updates: Vec::new(),
             window_events_sink: Default::default(),
             viewporter_state,
+            data_device_manager_state,
+            primary_selection_manager_state,
             fractional_scaling_manager,
-            kwin_blur_manager: KWinBlurManager::new(globals, queue_handle).ok(),
+            blur_manager: BgrEffectManager::new(globals, queue_handle).ok(),
+
+            data_transfer_state: Default::default(),
 
             seats,
             text_input_state: TextInputState::new(globals, queue_handle).ok(),
@@ -211,7 +249,84 @@ impl WinitState {
             // Make it true by default.
             dispatched_events: true,
             proxy_wake_up: false,
+
+            destroyed_windows_outside_event_loop: Vec::new(),
         })
+    }
+
+    /// Remove all windows when they are requested to close
+    /// This can be used when not in sync with the eventloop a cleanup
+    /// shall be done
+    pub(crate) fn execute_close_window(&mut self) {
+        for id in self
+            .window_requests
+            .get_mut()
+            .iter()
+            .filter_map(|p| if p.1.closed.load(Ordering::Relaxed) { Some(*p.0) } else { None })
+            .collect::<Vec<_>>()
+        {
+            let mut out = Vec::new();
+            if self.find_windows_to_close(&id, &mut out) {
+                for window_id in out.into_iter().rev() {
+                    self.destroyed_windows_outside_event_loop.push(window_id);
+                    self.remove_window(&window_id);
+                }
+            }
+        }
+    }
+
+    /// Drop the window from the window requests and the window list
+    /// If no user application holds a pointer to the window the window will be closed
+    pub(crate) fn remove_window(&mut self, w: &WindowId) {
+        let parent = self.windows.get_mut().get_mut(w).unwrap().lock().unwrap().parent();
+
+        if let Some(p) = parent.and_then(|p| self.windows.get_mut().get_mut(&p)) {
+            p.lock().unwrap().remove_child(w)
+        }
+
+        let window_requests = self.window_requests.get_mut();
+        window_requests.get(w).unwrap().take_closed();
+        mem::drop(window_requests.remove(w));
+        mem::drop(self.windows.get_mut().remove(w));
+        // Creating a popup during an application callback can enqueue its
+        // initial configure after this iteration has taken pending updates.
+        // Remove updates for the destroyed window so the next iteration
+        // cannot process them against the state we just removed.
+        self.window_compositor_updates.retain(|update| update.window_id != *w);
+    }
+
+    /// Recursive closing all windows from the child to the parent
+    pub(crate) fn find_windows_to_close(
+        &mut self,
+        window_id: &WindowId,
+        out: &mut Vec<WindowId>,
+    ) -> bool {
+        if !self
+            .window_requests
+            .get_mut()
+            .get(window_id)
+            .is_some_and(|w| w.closed.load(Ordering::Relaxed))
+        {
+            return false;
+        }
+
+        out.push(*window_id);
+        fn window_to_close(window_id: &WindowId, out: &mut Vec<WindowId>, state: &mut WinitState) {
+            // We don't need to check here if it should be closed, because if the parent should
+            // be closed all children must be closed as well
+            let Some(window_state) = state.windows.get_mut().get(window_id) else {
+                return;
+            };
+            let children = window_state.lock().unwrap().children().clone();
+            // First all children and then all subchildren
+            out.extend(&children);
+            for child in children.clone() {
+                window_to_close(&child, out, state);
+            }
+        }
+        window_to_close(window_id, out, self);
+
+        true
     }
 
     pub fn scale_factor_changed(
@@ -246,7 +361,7 @@ impl WinitState {
             self.window_compositor_updates[pos].scale_changed = true;
         } else if let Some(pointer) = self.pointer_surfaces.get(&surface.id()) {
             // Get the window, where the pointer resides right now.
-            let focused_window = match pointer.pointer().winit_data().focused_window() {
+            let focused_window = match pointer.pointer().winit_data().data().focused_window() {
                 Some(focused_window) => focused_window,
                 None => return,
             };
@@ -268,6 +383,40 @@ impl WinitState {
 
         updates[pos].close_window = true;
     }
+
+    /// Handle an `xdg_toplevel` configure event, shared by `Window` and `Dialog`
+    fn configure_xdg_toplevel(&mut self, window_id: WindowId, configure: WindowConfigure) {
+        let Some(window) = self.windows.get_mut().get_mut(&window_id) else {
+            tracing::debug!("got configure for dead window {window_id:?}, ignoring it");
+            return;
+        };
+        let index = if let Some(index) =
+            self.window_compositor_updates.iter().position(|update| update.window_id == window_id)
+        {
+            index
+        } else {
+            self.window_compositor_updates.push(WindowCompositorUpdate::new(window_id));
+            self.window_compositor_updates.len() - 1
+        };
+
+        // Populate the configure to the window.
+        self.window_compositor_updates[index].resized |= window
+            .lock()
+            .unwrap()
+            .configure_xdg_toplevel(configure, &self.shm, &self.subcompositor_state);
+
+        // NOTE: configure demands wl_surface::commit, however winit doesn't commit on behalf of
+        // the users, since it can break a lot of things, thus it'll ask users to redraw instead.
+        self.window_requests
+            .get_mut()
+            .get(&window_id)
+            .unwrap()
+            .redraw_requested
+            .store(true, Ordering::Relaxed);
+
+        // Manually mark that we've got an event, since configure may not generate a resize.
+        self.dispatched_events = true;
+    }
 }
 
 impl ShmHandler for WinitState {
@@ -279,6 +428,10 @@ impl ShmHandler for WinitState {
 impl WindowHandler for WinitState {
     fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, window: &Window) {
         let window_id = super::make_wid(window.wl_surface());
+        if !self.windows.get_mut().contains_key(&window_id) {
+            tracing::debug!("got close request for dead window {window_id:?}, ignoring it");
+            return;
+        }
         Self::queue_close(&mut self.window_compositor_updates, window_id);
     }
 
@@ -291,28 +444,38 @@ impl WindowHandler for WinitState {
         _serial: u32,
     ) {
         let window_id = super::make_wid(window.wl_surface());
+        self.configure_xdg_toplevel(window_id, configure);
+    }
+}
 
-        let pos = if let Some(pos) =
+impl PopupHandler for WinitState {
+    fn configure(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        popup: &XdgPopup,
+        configure: PopupConfigure,
+    ) {
+        let window_id = super::make_wid(popup.wl_surface());
+        let Some(window) = self.windows.get_mut().get_mut(&window_id) else {
+            tracing::debug!("got configure for dead window {window_id:?}, ignoring it");
+            return;
+        };
+
+        let index = if let Some(index) =
             self.window_compositor_updates.iter().position(|update| update.window_id == window_id)
         {
-            pos
+            index
         } else {
             self.window_compositor_updates.push(WindowCompositorUpdate::new(window_id));
             self.window_compositor_updates.len() - 1
         };
 
-        // Populate the configure to the window.
-        self.window_compositor_updates[pos].resized |= self
-            .windows
-            .get_mut()
-            .get_mut(&window_id)
-            .expect("got configure for dead window.")
-            .lock()
-            .unwrap()
-            .configure(configure, &self.shm, &self.subcompositor_state);
+        self.window_compositor_updates[index].resized |=
+            window.lock().unwrap().configure_popup(configure);
 
         // NOTE: configure demands wl_surface::commit, however winit doesn't commit on behalf of the
-        // users, since it can break a lot of things, thus it'll ask users to redraw instead.
+        // users, since it can break a lot of things, thus it'll ask users to redraw instead
         self.window_requests
             .get_mut()
             .get(&window_id)
@@ -322,6 +485,45 @@ impl WindowHandler for WinitState {
 
         // Manually mark that we've got an event, since configure may not generate a resize.
         self.dispatched_events = true;
+    }
+
+    fn done(&mut self, _: &Connection, _: &QueueHandle<Self>, popup: &XdgPopup) {
+        let window_id = super::make_wid(popup.wl_surface());
+        if !self.windows.get_mut().contains_key(&window_id) {
+            tracing::debug!("got popup_done for dead popup {window_id:?}, ignoring it");
+            return;
+        }
+        if let Some(window_requests) = self.window_requests.get_mut().get(&window_id) {
+            window_requests.closed.store(true, Ordering::Relaxed);
+        }
+        Self::queue_close(&mut self.window_compositor_updates, window_id);
+    }
+}
+
+impl DialogHandler for WinitState {
+    fn configure(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        dialog: &sctk::shell::xdg::dialog::Dialog,
+        configure: sctk::shell::xdg::window::WindowConfigure,
+        _serial: u32,
+    ) {
+        let window_id = super::make_wid(dialog.wl_surface());
+        self.configure_xdg_toplevel(window_id, configure);
+    }
+    fn request_close(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        window: &sctk::shell::xdg::dialog::Dialog,
+    ) {
+        let window_id = super::make_wid(window.wl_surface());
+        if !self.windows.get_mut().contains_key(&window_id) {
+            tracing::debug!("got close request for dead dialog {window_id:?}, ignoring it");
+            return;
+        }
+        Self::queue_close(&mut self.window_compositor_updates, window_id);
     }
 }
 
@@ -445,10 +647,5 @@ impl WindowCompositorUpdate {
     }
 }
 
-sctk::delegate_subcompositor!(WinitState);
-sctk::delegate_compositor!(WinitState);
-sctk::delegate_output!(WinitState);
+sctk::delegate_dispatch2!(WinitState);
 sctk::delegate_registry!(WinitState);
-sctk::delegate_shm!(WinitState);
-sctk::delegate_xdg_shell!(WinitState);
-sctk::delegate_xdg_window!(WinitState);

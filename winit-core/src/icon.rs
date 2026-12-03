@@ -1,9 +1,8 @@
+use std::any::Any;
 use std::error::Error;
 use std::ops::Deref;
 use std::sync::Arc;
 use std::{fmt, io, mem};
-
-use crate::as_any::AsAny;
 
 pub(crate) const PIXEL_SIZE: usize = mem::size_of::<u32>();
 
@@ -12,7 +11,7 @@ pub(crate) const PIXEL_SIZE: usize = mem::size_of::<u32>();
 pub struct Icon(pub Arc<dyn IconProvider>);
 
 // TODO remove that once split.
-pub trait IconProvider: AsAny + fmt::Debug + Send + Sync {}
+pub trait IconProvider: Any + fmt::Debug + Send + Sync {}
 
 impl Deref for Icon {
     type Target = dyn IconProvider;
@@ -26,6 +25,7 @@ impl_dyn_casting!(IconProvider);
 
 #[derive(Debug)]
 /// An error produced when using [`RgbaIcon::new`] with invalid arguments.
+#[non_exhaustive]
 pub enum BadIcon {
     /// Produced when the length of the `rgba` argument isn't divisible by 4, thus `rgba` can't be
     /// safely interpreted as 32bpp RGBA pixels.
@@ -69,7 +69,7 @@ pub struct RgbaIcon {
 
 impl RgbaIcon {
     pub fn new(rgba: Vec<u8>, width: u32, height: u32) -> Result<Self, BadIcon> {
-        if rgba.len() % PIXEL_SIZE != 0 {
+        if !rgba.len().is_multiple_of(PIXEL_SIZE) {
             return Err(BadIcon::ByteCountNotDivisibleBy4 { byte_count: rgba.len() });
         }
         let pixel_count = rgba.len() / PIXEL_SIZE;
@@ -103,5 +103,21 @@ impl IconProvider for RgbaIcon {}
 impl From<RgbaIcon> for Icon {
     fn from(value: RgbaIcon) -> Self {
         Self(Arc::new(value))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rgba_icon_accepts_valid_buffer() {
+        assert!(RgbaIcon::new(vec![0; 2 * 2 * PIXEL_SIZE], 2, 2).is_ok());
+    }
+
+    #[test]
+    fn rgba_icon_rejects_partial_pixel() {
+        let result = RgbaIcon::new(vec![0; 2 * 2 * PIXEL_SIZE - 1], 2, 2);
+        assert!(matches!(result, Err(BadIcon::ByteCountNotDivisibleBy4 { byte_count: 15 })));
     }
 }

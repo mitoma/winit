@@ -1,7 +1,11 @@
 use cfg_aliases::cfg_aliases;
 
+#[allow(
+    clippy::disallowed_macros,
+    reason = "Only relevant for examples and Winit, our usage of println! is fine here."
+)]
 fn main() {
-    // The script doesn't depend on our code.
+    // Dummy invocation to enable change-tracking in build scripts.
     println!("cargo:rerun-if-changed=build.rs");
 
     // Setup cfg aliases.
@@ -19,6 +23,8 @@ fn main() {
         x11_platform: { all(feature = "x11", free_unix, not(redox)) },
         wayland_platform: { all(feature = "wayland", free_unix, not(redox)) },
         orbital_platform: { redox },
+        builtin_platform: { any(android_platform, web_platform, macos_platform, ios_platform,
+            windows_platform, x11_platform, wayland_platform, orbital_platform) },
     }
 
     // Winit defined cfgs.

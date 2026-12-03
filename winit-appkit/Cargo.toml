@@ -9,6 +9,7 @@ rust-version.workspace = true
 version.workspace = true
 
 [features]
+private-apple-apis = []
 serde = ["dep:serde", "bitflags/serde", "smol_str/serde", "dpi/serde"]
 
 [dependencies]
@@ -27,6 +28,7 @@ dispatch2 = { workspace = true, features = ["std", "objc2"] }
 objc2.workspace = true
 objc2-app-kit = { workspace = true, features = [
     "std",
+    "block2",
     "objc2-core-foundation",
     "NSAppearance",
     "NSApplication",
@@ -36,6 +38,8 @@ objc2-app-kit = { workspace = true, features = [
     "NSControl",
     "NSCursor",
     "NSDragging",
+    "NSDraggingItem",
+    "NSDraggingSession",
     "NSEvent",
     "NSGraphics",
     "NSGraphicsContext",
@@ -46,13 +50,16 @@ objc2-app-kit = { workspace = true, features = [
     "NSOpenGLView",
     "NSPanel",
     "NSPasteboard",
+    "NSPasteboardItem",
     "NSResponder",
     "NSRunningApplication",
     "NSScreen",
     "NSTextInputClient",
     "NSTextInputContext",
+    "NSTrackingArea",
     "NSToolbar",
     "NSView",
+    "NSVisualEffectView",
     "NSWindow",
     "NSWindowScripting",
     "NSWindowTabGroup",
@@ -104,13 +111,19 @@ objc2-foundation = { workspace = true, features = [
     "NSRunLoop",
     "NSString",
     "NSThread",
+    "NSURL",
     "NSValue",
 ] }
-winit-common = { workspace = true, features = ["core-foundation", "event-handler"] }
+winit-common = { workspace = true, features = [
+    "core-foundation",
+    "event-handler",
+    "foundation",
+    "positioner",
+] }
 
 [dev-dependencies]
 winit.workspace = true
 
 [package.metadata.docs.rs]
-all-features = true
+features = ["serde"]
 targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]

@@ -2,8 +2,7 @@
 use std::cell::LazyCell;
 use std::cmp::Ordering;
 use std::f64;
-use std::path::PathBuf;
-use std::sync::{Mutex, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
 use dpi::{PhysicalPosition, PhysicalSize};
 #[cfg(feature = "serde")]
@@ -11,8 +10,9 @@ use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
 use crate::Instant;
-use crate::error::RequestError;
-use crate::event_loop::AsyncRequestSerial;
+use crate::data_transfer::{DataTransferId, TypedData};
+use crate::error::InternalError;
+use crate::event_loop::{AsyncRequestSerial, DndAction};
 use crate::keyboard::{self, ModifiersKeyState, ModifiersKeys, ModifiersState};
 #[cfg(doc)]
 use crate::window::Window;
@@ -20,6 +20,7 @@ use crate::window::{ActivationToken, Theme};
 
 /// Describes the reason the event loop is resuming.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum StartCause {
     /// Sent if the time specified by [`ControlFlow::WaitUntil`] has been reached. Contains the
     /// moment the timeout was requested and the requested resume time. The actual resume time is
@@ -44,6 +45,7 @@ pub enum StartCause {
 
 /// Describes an event from a [`Window`].
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum WindowEvent {
     /// The activation token was delivered back and now could be used.
     ActivationTokenDone { serial: AsyncRequestSerial, token: ActivationToken },
@@ -75,41 +77,100 @@ pub enum WindowEvent {
     /// The window has been destroyed.
     Destroyed,
 
-    /// A file drag operation has entered the window.
+    /// A drag operation has entered the window.
+    ///
+    /// The user can use the `id` to read information about the incoming dragged data, and report
+    /// whether the operation is accepted or rejected back to the operating system (see
+    /// [`crate::event_loop::ActiveEventLoop::set_valid_dnd_actions`](`crate::event_loop::ActiveEventLoop::set_valid_dnd_actions`)).
+    ///
+    /// To read the data being dragged, see
+    /// [`crate::event_loop::ActiveEventLoop::fetch_data_transfer`](`crate::event_loop::ActiveEventLoop::fetch_data_transfer`).
     DragEntered {
-        /// List of paths that are being dragged onto the window.
-        paths: Vec<PathBuf>,
-        /// (x,y) coordinates in pixels relative to the top-left corner of the window. May be
-        /// negative on some platforms if something is dragged over a window's decorations (title
-        /// bar, frame, etc).
-        position: PhysicalPosition<f64>,
-    },
-    /// A file drag operation has moved over the window.
-    DragMoved {
-        /// (x,y) coordinates in pixels relative to the top-left corner of the window. May be
-        /// negative on some platforms if something is dragged over a window's decorations (title
-        /// bar, frame, etc).
-        position: PhysicalPosition<f64>,
-    },
-    /// The file drag operation has dropped file(s) on the window.
-    DragDropped {
-        /// List of paths that are being dragged onto the window.
-        paths: Vec<PathBuf>,
-        /// (x,y) coordinates in pixels relative to the top-left corner of the window. May be
-        /// negative on some platforms if something is dragged over a window's decorations (title
-        /// bar, frame, etc).
-        position: PhysicalPosition<f64>,
-    },
-    /// The file drag operation has been cancelled or left the window.
-    DragLeft {
-        /// (x,y) coordinates in pixels relative to the top-left corner of the window. May be
-        /// negative on some platforms if something is dragged over a window's decorations (title
-        /// bar, frame, etc).
+        /// ID of the data transfer object, see
+        /// [`crate::event_loop::ActiveEventLoop::data_transfer`](`crate::event_loop::ActiveEventLoop::data_transfer`).
+        id: DataTransferId,
+        /// (x,y) coordinates in pixels relative to the top-left corner of the window.
         ///
-        /// ## Platform-specific
+        /// May be negative on some platforms if something is dragged over a window's decorations
+        /// (title bar, frame, etc).
         ///
-        /// - **Windows:** Always emits [`None`].
+        /// Some platforms will provide this on enter, others do not. If
+        /// [`crate::event_loop::ActiveEventLoop::set_valid_dnd_actions`](`crate::event_loop::ActiveEventLoop::set_valid_dnd_actions`)
+        /// is never called, the default state is for the drag operation to be rejected. The
+        /// position is provided here when available to allow the application to accept a drag
+        /// operation as soon as possible, preventing the cursor from flickering from rejected to
+        /// accepted.
         position: Option<PhysicalPosition<f64>>,
+    },
+    /// The position of an ongoing drag operation has changed.
+    DragPosition {
+        /// ID of the data transfer object, see
+        /// [`crate::event_loop::ActiveEventLoop::data_transfer`](`crate::event_loop::ActiveEventLoop::data_transfer`).
+        id: DataTransferId,
+        /// (x,y) coordinates in pixels relative to the top-left corner of the window.
+        ///
+        /// May be negative on some platforms if something is dragged over a window's decorations
+        /// (title bar, frame, etc).
+        position: PhysicalPosition<f64>,
+        /// The drag action proposed by the OS, based on the actions supplied in
+        /// [`crate::event_loop::ActiveEventLoop::set_valid_dnd_actions`], the actions available on
+        /// the source, and the held modifier keys.
+        ///
+        /// This may be `None` if the backend has not supplied a valid action. On some platforms
+        /// (in particular, X11), the application is only informed of the proposed action once
+        /// the operation completes.
+        proposed_action: Option<DndAction>,
+    },
+    /// A drag operation has dropped file(s) on the window.
+    DragDropped {
+        /// ID of the data transfer object, see
+        /// [`crate::event_loop::ActiveEventLoop::data_transfer`].
+        id: DataTransferId,
+        /// The drag action proposed by the OS, based on the actions supplied in
+        /// [`crate::event_loop::ActiveEventLoop::set_valid_dnd_actions`], the actions available on
+        /// the source, and the held modifier keys.
+        ///
+        /// This may be `None` if the backend has not supplied a valid action. This is different
+        /// from the drag being canceled: the drag completed successfully, we just don't know
+        /// what action was selected.
+        proposed_action: Option<DndAction>,
+    },
+    /// A drag operation has been canceled or left the window.
+    DragLeft {
+        /// ID of the data transfer object, see
+        /// [`crate::event_loop::ActiveEventLoop::data_transfer`].
+        id: DataTransferId,
+    },
+    /// Data is available for a specific fetch request, see
+    /// [`fetch_data_transfer`](crate::event_loop::ActiveEventLoop::data_transfer).
+    ///
+    /// This event is sent to the window receiving the drag-and-drop event or requesting clipboard
+    /// data (see [`crate::event_loop::ActiveEventLoop::fetch_data_transfer`]).
+    DataTransferReceived {
+        /// ID of the data transfer object, see
+        /// [`crate::event_loop::ActiveEventLoop::data_transfer`].
+        id: DataTransferId,
+        /// Serial returned from `fetch_data_transfer`.
+        serial: AsyncRequestSerial,
+        /// The data for the transfer, with a specific type.
+        value: Arc<dyn TypedData>,
+    },
+
+    /// A drag operation started with `start_drag` has been dropped.
+    OutgoingDragDropped {
+        /// The ID returned from `start_drag`
+        id: DataTransferId,
+        /// The operation selected by the drop destination.
+        ///
+        /// This may be `None` if the backend has not supplied a valid action. This is different
+        /// from the drag being canceled: the drag completed successfully, we just don't know
+        /// what action was selected.
+        action: Option<DndAction>,
+    },
+    /// A drag operation started with `start_drag` has been canceled.
+    OutgoingDragCanceled {
+        /// The ID returned from `start_drag`
+        id: DataTransferId,
     },
 
     /// The window gained or lost focus.
@@ -156,6 +217,8 @@ pub enum WindowEvent {
     Ime(Ime),
 
     /// The pointer has moved on the window.
+    ///
+    /// Should be emitted regardless of window focus.
     PointerMoved {
         device_id: Option<DeviceId>,
 
@@ -184,6 +247,8 @@ pub enum WindowEvent {
     },
 
     /// The pointer has entered the window.
+    ///
+    /// Should be emitted regardless of window focus.
     PointerEntered {
         device_id: Option<DeviceId>,
 
@@ -209,6 +274,8 @@ pub enum WindowEvent {
     },
 
     /// The pointer has left the window.
+    ///
+    /// Should be emitted regardless of window focus.
     PointerLeft {
         device_id: Option<DeviceId>,
 
@@ -235,7 +302,20 @@ pub enum WindowEvent {
     },
 
     /// A mouse wheel movement or touchpad scroll occurred.
-    MouseWheel { device_id: Option<DeviceId>, delta: MouseScrollDelta, phase: TouchPhase },
+    MouseWheel {
+        device_id: Option<DeviceId>,
+        delta: MouseScrollDelta,
+        phase: TouchPhase,
+
+        /// What is driving the scroll: a wheel, fingers on a touchpad, or the system
+        /// continuing a finger scroll with momentum.
+        ///
+        /// ## Platform-specific
+        ///
+        /// - **macOS / Wayland:** Reported.
+        /// - **Windows / X11 / Web / Orbital / iOS / Android:** Always [`ScrollSource::Unknown`].
+        source: ScrollSource,
+    },
 
     /// An mouse button press has been received.
     PointerButton {
@@ -261,7 +341,40 @@ pub enum WindowEvent {
         primary: bool,
 
         button: ButtonSource,
+
+        /// Whether this event is part of the click that activated an otherwise inactive window.
+        ///
+        /// On macOS, AppKit normally consumes the click that brings a window forward without
+        /// delivering it as a regular mouse event (controlled by [`acceptsFirstMouse:`]). Winit
+        /// always delivers it, but tags both the activating press *and* its matching release
+        /// with this flag so applications can short-circuit the whole gesture with a single
+        /// check — e.g. ignore activation clicks for destructive or button-like targets while
+        /// accepting them for low-risk actions (selection, scrolling).
+        ///
+        /// ## Platform-specific
+        ///
+        /// - **Only available on macOS.** Always `false` on every other platform.
+        /// - Only ever `true` for the left mouse button. Intervening drag motion (delivered as
+        ///   [`WindowEvent::PointerMoved`]) is not tagged; applications that care about drags
+        ///   during the activation gesture must track that state themselves.
+        ///
+        /// [`acceptsFirstMouse:`]: https://developer.apple.com/documentation/appkit/nsview/acceptsfirstmouse(_:)
+        is_macos_activation_click: bool,
     },
+
+    /// Multi-finger hold gesture on the touchpad or touchscreen without movement.
+    ///
+    /// The `phase` field indicates the lifecycle of the hold gesture:
+    /// - `Started`: One or more fingers are in contact with the touchpad/touchscreen.
+    /// - `Ended`: All fingers have been lifted from the touchpad/touchscreen.
+    /// - `Cancelled`: The hold gesture was interrupted, for example when another finger touches the
+    ///   touchpad (causing a new `Started` event with more fingers), or when movement begins and
+    ///   transitions to other gestures like pinch, pan, or rotation.
+    ///
+    /// ## Platform-specific
+    ///
+    /// - Only available on **Wayland**.
+    HoldGesture { device_id: Option<DeviceId>, phase: TouchPhase },
 
     /// Two-finger pinch gesture, often used for magnification.
     ///
@@ -430,6 +543,7 @@ pub enum WindowEvent {
 /// **Wayland/X11:** [`Unknown`](Self::Unknown) device types are converted to known variants by the
 /// system.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum PointerKind {
     Mouse,
     /// See [`PointerSource::Touch`] for more details.
@@ -447,6 +561,7 @@ pub enum PointerKind {
 /// **Wayland/X11:** [`Unknown`](Self::Unknown) device types are converted to known variants by the
 /// system.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum PointerSource {
     Mouse,
     /// Represents a touch event.
@@ -515,7 +630,21 @@ impl From<PointerSource> for PointerKind {
 /// **Wayland/X11:** [`Unknown`](Self::Unknown) device types are converted to known variants by the
 /// system.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum ButtonSource {
+    /// ## Platform-specific
+    ///
+    /// ### macOS
+    ///
+    /// Users may expect holding [<kbd>CTRL</kbd>](ModifiersState::CONTROL) while
+    /// clicking [`MouseButton::Left`] to result in a "secondary" click, but the way these
+    /// clicks behave natively is slightly different from how a physical secondary
+    /// button press would, depending on the content under the cursor when clicked. If
+    /// applications want this behavior they should implement it themselves by interpreting
+    /// [`Left`](MouseButton::Left) clicks as secondary when
+    /// [<kbd>CTRL</kbd>](ModifiersState::CONTROL) is held and their internal logic deems it
+    /// appropriate for the content under the pointer.
+    /// See also <https://github.com/rust-windowing/winit/issues/4469>.
     Mouse(MouseButton),
     /// See [`PointerSource::Touch`] for more details.
     ///
@@ -616,6 +745,7 @@ impl FingerId {
 ///
 /// [window events]: WindowEvent
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum DeviceEvent {
     /// Change in physical position of a pointing device.
     ///
@@ -791,7 +921,7 @@ pub struct KeyEvent {
     ///
     /// ## Platform-specific
     ///
-    /// - **Android:** Unimplemented, this field is always the same value as `text`.
+    /// - **Android:** This field is always the same value as `text`.
     /// - **iOS:** Unimplemented, this field is always the same value as `text`.
     /// - **Web:** Unsupported, this field is always the same value as `text`.
     pub text_with_all_modifiers: Option<SmolStr>,
@@ -912,8 +1042,7 @@ impl From<ModifiersState> for Modifiers {
 /// // Press "`" key
 /// Ime::Preedit("`", Some((0, 0)))
 /// // Press "E" key
-/// Ime::Preedit("", None) // Synthetic event generated by winit to clear preedit.
-/// Ime::Commit("é")
+/// Ime::Commit("é") // The commit clears the preedit.
 /// ```
 ///
 /// Additionally, certain input devices are configured to display a candidate box that allow the
@@ -933,11 +1062,11 @@ impl From<ModifiersState> for Modifiers {
 /// // Press space key
 /// Ime::Preedit("啊b", Some((3, 3)))
 /// // Press space key
-/// Ime::Preedit("", None) // Synthetic event generated by winit to clear preedit.
-/// Ime::Commit("啊不")
+/// Ime::Commit("啊不") // The commit clears the preedit.
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[allow(clippy::exhaustive_enums)]
 pub enum Ime {
     /// Notifies when the IME was enabled.
     ///
@@ -957,7 +1086,7 @@ pub enum Ime {
 
     /// Notifies when text should be inserted into the editor widget.
     ///
-    /// Right before this event winit will send empty [`Self::Preedit`] event.
+    /// This event clears the preedit.
     Commit(String),
 
     /// Delete text surrounding the cursor or selection.
@@ -986,10 +1115,19 @@ pub enum Ime {
 /// Describes touch-screen input state.
 #[derive(Debug, Hash, PartialEq, Eq, Clone, Copy)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[allow(clippy::exhaustive_enums)]
 pub enum TouchPhase {
+    /// Initial touch contact or gesture start, for example when one or more fingers touch the
+    /// screen or touchpad.
     Started,
+    /// The touch contact point changed, for example without lifting the finger.
     Moved,
+    /// All touch contact points have been lifted from the touchscreen or touchpad.
+    ///
+    /// This event is important as it should clear any state or event in flight that was
+    /// generated by the preceding `Started` and `Moved` events.
     Ended,
+    /// The event was cancelled and should cancel any event in flight and clear state.
     Cancelled,
 }
 
@@ -997,6 +1135,7 @@ pub enum TouchPhase {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[doc(alias = "Pressure")]
+#[allow(clippy::exhaustive_enums)]
 pub enum Force {
     /// On iOS, the force is calibrated so that the same number corresponds to
     /// roughly the same amount of pressure on the screen regardless of the
@@ -1198,18 +1337,16 @@ impl TabletToolTilt {
             }
         }
 
-        let altitude;
-
-        if self.x.abs() == 90 || self.y.abs() == 90 {
-            altitude = 0.;
+        let altitude = if self.x.abs() == 90 || self.y.abs() == 90 {
+            0.
         } else if self.x == 0 {
-            altitude = PI_0_5 - y.abs();
+            PI_0_5 - y.abs()
         } else if self.y == 0 {
-            altitude = PI_0_5 - x.abs();
+            PI_0_5 - x.abs()
         } else {
             // Non-boundary case: neither tiltX nor tiltY is equal to 0 or +-90
-            altitude = f64::atan(1. / f64::sqrt(x.tan().powi(2) + y.tan().powi(2)));
-        }
+            f64::atan(1. / f64::sqrt(x.tan().powi(2) + y.tan().powi(2)))
+        };
 
         TabletToolAngle { altitude, azimuth }
     }
@@ -1307,6 +1444,7 @@ impl TabletToolAngle {
 /// Describes the input state of a key.
 #[derive(Debug, Hash, PartialEq, Eq, Clone, Copy)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[allow(clippy::exhaustive_enums)]
 pub enum ElementState {
     Pressed,
     Released,
@@ -1337,6 +1475,7 @@ impl ElementState {
 #[derive(Debug, Hash, PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[repr(u8)]
+#[allow(clippy::exhaustive_enums)]
 pub enum MouseButton {
     /// The primary (usually left) button
     Left = 0,
@@ -1432,6 +1571,7 @@ impl MouseButton {
 /// Describes a button of a tool, e.g. a pen.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[cfg_attr(feature = "serde", derive(Deserialize, Serialize))]
+#[allow(clippy::exhaustive_enums)]
 pub enum TabletToolButton {
     Contact,
     Barrel,
@@ -1454,6 +1594,7 @@ impl From<TabletToolButton> for Option<MouseButton> {
 /// Describes a difference in the mouse scroll wheel state.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub enum MouseScrollDelta {
     /// Amount in lines or rows to scroll in the horizontal
     /// and vertical directions.
@@ -1478,6 +1619,35 @@ pub enum MouseScrollDelta {
     PixelDelta(PhysicalPosition<f64>),
 }
 
+/// What is driving a [`WindowEvent::MouseWheel`] event.
+///
+/// This lets an application treat the different kinds of scrolling differently, for example
+/// to not scroll a slider during system-driven momentum scrolling, or to implement its own
+/// momentum scrolling only on platforms where the system doesn't.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub enum ScrollSource {
+    /// The platform doesn't say.
+    Unknown,
+
+    /// A physical wheel, usually on a mouse (including tilting it sideways).
+    Wheel,
+
+    /// Fingers moving on a touchpad.
+    ///
+    /// On platforms that report a [`TouchPhase`], the fingers are on the touchpad from
+    /// [`TouchPhase::Started`] until [`TouchPhase::Ended`].
+    Finger,
+
+    /// The system is continuing a finger scroll after the fingers were lifted, with
+    /// decaying speed, such as the "momentum phase" on macOS.
+    ///
+    /// On platforms that report a [`TouchPhase`], this gets its own [`TouchPhase::Started`]
+    /// … [`TouchPhase::Ended`] cycle after the [`ScrollSource::Finger`] one.
+    Momentum,
+}
+
 /// Handle to synchronously change the size of the window from the [`WindowEvent`].
 #[derive(Debug, Clone)]
 pub struct SurfaceSizeWriter {
@@ -1493,21 +1663,21 @@ impl SurfaceSizeWriter {
     pub fn request_surface_size(
         &mut self,
         new_surface_size: PhysicalSize<u32>,
-    ) -> Result<(), RequestError> {
+    ) -> Result<(), InternalError> {
         if let Some(inner) = self.new_surface_size.upgrade() {
             *inner.lock().unwrap() = new_surface_size;
             Ok(())
         } else {
-            Err(RequestError::Ignored)
+            Err(InternalError::new("SurfaceSizeWriter connection failed"))
         }
     }
 
     /// Get the currently stashed surface size.
-    pub fn surface_size(&self) -> Result<PhysicalSize<u32>, RequestError> {
+    pub fn surface_size(&self) -> Result<PhysicalSize<u32>, InternalError> {
         if let Some(inner) = self.new_surface_size.upgrade() {
             Ok(*inner.lock().unwrap())
         } else {
-            Err(RequestError::Ignored)
+            Err(InternalError::new("SurfaceSizeWriter connection failed"))
         }
     }
 }
@@ -1541,16 +1711,20 @@ mod tests {
             use crate::event::Ime::Enabled;
             use crate::event::WindowEvent::*;
             use crate::event::{PointerKind, PointerSource};
+            use crate::event_loop::DndAction;
+            use crate::data_transfer::DataTransferId;
+
+            let dnd_data = DataTransferId::from_raw(123);
 
             with_window_event(CloseRequested);
             with_window_event(Destroyed);
             with_window_event(Focused(true));
             with_window_event(Moved((0, 0).into()));
             with_window_event(SurfaceResized((0, 0).into()));
-            with_window_event(DragEntered { paths: vec!["x.txt".into()], position: (0, 0).into() });
-            with_window_event(DragMoved { position: (0, 0).into() });
-            with_window_event(DragDropped { paths: vec!["x.txt".into()], position: (0, 0).into() });
-            with_window_event(DragLeft { position: Some((0, 0).into()) });
+            with_window_event(DragEntered { id: dnd_data, position: None });
+            with_window_event(DragPosition { id: dnd_data, position: (0, 0).into(), proposed_action: Some(DndAction::Copy) });
+            with_window_event(DragDropped { id: dnd_data, proposed_action: Some(DndAction::Copy) });
+            with_window_event(DragLeft { id: dnd_data });
             with_window_event(Ime(Enabled));
             with_window_event(PointerMoved {
                 device_id: None,
@@ -1575,6 +1749,7 @@ mod tests {
                 device_id: None,
                 delta: event::MouseScrollDelta::LineDelta(0.0, 0.0),
                 phase: event::TouchPhase::Started,
+                source: event::ScrollSource::Unknown,
             });
             with_window_event(PointerButton {
                 device_id: None,
@@ -1582,6 +1757,7 @@ mod tests {
                 state: event::ElementState::Pressed,
                 position: (0, 0).into(),
                 button: event::ButtonSource::Unknown(0),
+                is_macos_activation_click: false,
             });
             with_window_event(PointerButton {
                 device_id: None,
@@ -1592,6 +1768,7 @@ mod tests {
                     finger_id: fid,
                     force: Some(event::Force::Normalized(0.0)),
                 },
+                is_macos_activation_click: false,
             });
             with_window_event(PinchGesture {
                 device_id: None,

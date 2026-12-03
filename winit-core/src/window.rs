@@ -1,4 +1,7 @@
 //! The [`Window`] trait and associated types.
+mod positioner;
+
+use std::any::Any;
 use std::fmt;
 
 use bitflags::bitflags;
@@ -6,10 +9,10 @@ use cursor_icon::CursorIcon;
 use dpi::{
     LogicalPosition, LogicalSize, PhysicalInsets, PhysicalPosition, PhysicalSize, Position, Size,
 };
+pub use positioner::{WindowAnchor, WindowConstraintAdjustment, WindowGravity};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
-use crate::as_any::AsAny;
 use crate::cursor::Cursor;
 use crate::error::RequestError;
 use crate::icon::Icon;
@@ -46,6 +49,120 @@ impl fmt::Debug for WindowId {
     }
 }
 
+/// The role of a window, used to request platform-specific window behavior.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum WindowType {
+    /// A normal, top-level window.
+    #[default]
+    Window,
+    /// A short-lived window anchored to a parent, such as a menu, combo-box dropdown, or
+    /// tooltip. Requires a parent set via [`WindowAttributes::with_parent_window`], and its
+    /// position is interpreted relative to that parent.
+    ///
+    /// The anchor/gravity/positioning system described on [`WindowAttributes::with_positioner`]
+    /// can be used to position the popup or window in a more advanced way
+    ///
+    /// ## Platform-specific
+    ///
+    /// - **macOS:** A borderless, non-activating child window. The system does *not* draw rounded
+    ///   corners for it. To get a rounded, native-looking popup, create it transparent (via
+    ///   [`WindowAttributes::with_transparent`]) and render the round border yourself.
+    /// - **X11, Web, Android, iOS, Orbital:** An error is returned because it is not implemented.
+    Popup,
+    /// A native modal or non-modal dialog anchored to a parent window, requiring a parent set
+    /// via [`WindowAttributes::with_parent_window`].
+    ///
+    /// See [`WindowAttributes::with_modal`] to control whether the dialog is modal.
+    ///
+    /// ## Platform-specific
+    ///
+    /// - **Wayland:** An `xdg_toplevel` with its parent set via `xdg_toplevel.set_parent`, extended
+    ///   with the `xdg-dialog-v1` protocol. If the compositor doesn't support `xdg-dialog-v1` (no
+    ///   `xdg_wm_dialog_v1` global), a normal window with the same parent is created instead. In
+    ///   that case [`WindowAttributes::with_modal`] has no effect, and the created window's
+    ///   [`Window::window_type`] returns [`WindowType::Window`] rather than [`WindowType::Dialog`].
+    /// - **Windows:** An owned window (see MSDN's [owned windows]) that is always on top of its
+    ///   parent. When modal, the parent is disabled via `EnableWindow` while the dialog is visible,
+    ///   and re-enabled and reactivated once no modal dialog on it is visible anymore (hidden or
+    ///   closed). Positions (via [`WindowAttributes::with_position`], [`Window::outer_position`]
+    ///   and [`Window::set_outer_position`]) are relative to the parent's client area; without an
+    ///   initial position, the dialog is centered over its parent. Moving a modal dialog moves its
+    ///   parent along with it, so the dialog keeps its position relative to the parent.
+    /// - **macOS:** A non-modal dialog is a child window of its parent (moving along with it),
+    ///   positioned like on Windows. A modal dialog is presented as a sheet attached to its parent,
+    ///   which AppKit positions itself, so it can't be moved and any position is ignored.
+    /// - **X11, Web, Android, iOS, Orbital:** An error is returned because it is not implemented.
+    ///
+    /// [owned windows]: https://learn.microsoft.com/en-us/windows/win32/winmsg/window-features#owned-windows
+    Dialog,
+}
+
+/// The positioner state backing a window's anchor-based placement.
+///
+/// Set at window creation via [`WindowAttributes::with_positioner`], and read/mutated at runtime
+/// through [`Window::positioner`]/[`Window::set_positioner`]. See those methods for
+/// platform-specific behavior, and [`WindowPositioner::default`] for the values used when
+/// [`WindowAttributes::with_positioner`] is never called.
+///
+/// The structure is based on the wayland structure. For more information see the wayland
+/// documentation [XDG Positioner](https://wayland.app/protocols/xdg-shell#xdg_positioner)
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowPositioner {
+    /// The edge or corner of the anchor rect used to position the window relative to it.
+    ///
+    /// Combined with [`gravity`](Self::gravity), this controls which corner/edge of the anchor
+    /// rectangle the window is pinned to. Defaults to [`WindowAnchor::Center`].
+    pub anchor: WindowAnchor,
+    /// The anchor rectangle the window is positioned relative to.
+    ///
+    /// The [`Position`] is the top-left corner of the rectangle relative to the parent window's
+    /// content area, and the [`Size`] its dimensions. Defaults to a `1x1` rectangle at the
+    /// content origin. Passing a [`WindowPositioner`] to [`WindowAttributes::with_positioner`]
+    /// overrides the position value set with [`WindowAttributes::with_position`].
+    pub anchor_rect: (Position, Size),
+    /// The window's position relative to the anchor rect. Defaults to no offset.
+    pub offset: Position,
+    /// The direction the window surface extends away from the anchor point.
+    ///
+    /// Combined with [`anchor`](Self::anchor), this determines the final position of the window
+    /// relative to its anchor rectangle. Defaults to [`WindowGravity::Center`].
+    pub gravity: WindowGravity,
+    /// How the window should be repositioned when it would be constrained.
+    ///
+    /// The flags in [`WindowConstraintAdjustment`] can be combined to allow sliding, flipping,
+    /// and/or resizing the window independently on each axis. Defaults to no adjustment.
+    pub constraint_adjustment: WindowConstraintAdjustment,
+}
+
+impl WindowPositioner {
+    pub fn new(
+        anchor: WindowAnchor,
+        anchor_rect: (Position, Size),
+        offset: Position,
+        gravity: WindowGravity,
+        constraint_adjustment: WindowConstraintAdjustment,
+    ) -> Self {
+        WindowPositioner { anchor, anchor_rect, offset, gravity, constraint_adjustment }
+    }
+}
+
+impl Default for WindowPositioner {
+    fn default() -> Self {
+        Self {
+            anchor: WindowAnchor::default(),
+            anchor_rect: (
+                Position::Logical(LogicalPosition::new(0.0, 0.0)),
+                Size::Logical(LogicalSize::new(1.0, 1.0)),
+            ),
+            offset: Position::Logical(LogicalPosition::new(0.0, 0.0)),
+            gravity: WindowGravity::default(),
+            constraint_adjustment: WindowConstraintAdjustment::empty(),
+        }
+    }
+}
+
 /// Attributes used when creating a window.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -54,6 +171,9 @@ pub struct WindowAttributes {
     pub min_surface_size: Option<Size>,
     pub max_surface_size: Option<Size>,
     pub surface_resize_increments: Option<Size>,
+    /// The initial position of the window in screen coordinates.
+    ///
+    /// For popups and dialogs, this position is relative to the parent window.
     pub position: Option<Position>,
     pub resizable: bool,
     pub enabled_buttons: WindowButtons,
@@ -67,11 +187,22 @@ pub struct WindowAttributes {
     pub preferred_theme: Option<Theme>,
     pub content_protected: bool,
     pub window_level: WindowLevel,
+    /// Whether the window should be activated (focused) when shown.
+    ///
+    /// For [`WindowType::Popup`] windows this also controls keyboard grabbing:
+    /// - `true` — the popup captures keyboard input (Win32: omits `WS_EX_NOACTIVATE`, macOS: uses
+    ///   an activating `NSWindow`, Wayland: issues `xdg_popup.grab`).
+    /// - `false` — the popup is non-activating and the parent window keeps focus (Win32:
+    ///   `WS_EX_NOACTIVATE`, macOS: `NSWindowStyleMask::NonactivatingPanel`, Wayland: no grab).
     pub active: bool,
     pub cursor: Cursor,
     pub(crate) parent_window: Option<SendSyncRawWindowHandle>,
     pub fullscreen: Option<Fullscreen>,
     pub platform: Option<Box<dyn PlatformWindowAttributes>>,
+    pub window_type: WindowType,
+    /// See [`WindowAttributes::with_positioner`].
+    pub positioner: Option<WindowPositioner>,
+    pub modal: bool,
 }
 
 impl WindowAttributes {
@@ -145,6 +276,8 @@ impl WindowAttributes {
     ///   position. There may be a small gap between this position and the window due to the
     ///   specifics of the Window Manager.
     /// - **X11:** The top left corner of the window, the window's "outer" position.
+    /// - **Wayland:** The top left corner of the window if the window type is `WindowType::Popup`
+    ///   otherwise ignored
     /// - **Others:** Ignored.
     #[inline]
     pub fn with_position<P: Into<Position>>(mut self, position: P) -> Self {
@@ -324,9 +457,13 @@ impl WindowAttributes {
     /// The window should be assumed as not focused by default
     /// following by the [`WindowEvent::Focused`].
     ///
+    /// For [`WindowType::Popup`] windows, also controls keyboard grabbing — see
+    /// [`WindowAttributes::active`] for details.
+    ///
     /// ## Platform-specific:
     ///
-    /// **Android / iOS / X11 / Wayland / Orbital:** Unsupported.
+    /// **Android / iOS / X11 / Orbital:** Unsupported.
+    /// **Wayland:** Only supported for [`WindowType::Popup`].
     ///
     /// [`WindowEvent::Focused`]: crate::event::WindowEvent::Focused
     #[inline]
@@ -356,11 +493,23 @@ impl WindowAttributes {
     ///
     /// ## Platform-specific
     ///
-    /// - **Windows** : A child window has the WS_CHILD style and is confined
-    ///   to the client area of its parent window. For more information, see
+    /// - **Windows** : For [`WindowType::Window`], a child window has the WS_CHILD style and is
+    ///   confined to the client area of its parent window. For more information, see
     ///   <https://docs.microsoft.com/en-us/windows/win32/winmsg/window-features#child-windows>
+    ///   For [`WindowType::Popup`] and [`WindowType::Dialog`], the window instead becomes an
+    ///   *owned* window (no WS_CHILD style) positioned relative to, and always on top of, this
+    ///   parent -- see [`WindowType::Dialog`]'s platform-specific notes.
     /// - **X11**: A child window is confined to the client area of its parent window.
-    /// - **Android / iOS / Wayland / Web:** Unsupported.
+    /// - **Wayland:** The parent must be a window created by the same event loop. For
+    ///   [`WindowType::Window`] and [`WindowType::Dialog`], the parent must be a window or a dialog
+    ///   (not a popup). The child is attached to it with `xdg_toplevel.set_parent`; where it is
+    ///   placed is up to the compositor. When the parent is closed, its children are closed as well
+    ///   and receive [`WindowEvent::Destroyed`]. They stay visible until the application drops
+    ///   them, and so does the parent, which is only destroyed once all its children have been
+    ///   dropped.
+    /// - **Android / iOS / Web:** Unsupported.
+    ///
+    /// [`WindowEvent::Destroyed`]: crate::event::WindowEvent::Destroyed
     #[inline]
     pub unsafe fn with_parent_window(
         mut self,
@@ -376,6 +525,70 @@ impl WindowAttributes {
     #[inline]
     pub fn with_platform_attributes(mut self, platform: Box<dyn PlatformWindowAttributes>) -> Self {
         self.platform = Some(platform);
+        self
+    }
+
+    /// Sets the [`WindowType`] (window vs. popup).
+    ///
+    /// Used by the Windows, Wayland and macOS backends; on X11 [`WindowType::Popup`] is not
+    /// implemented and window creation returns an error.
+    /// If the type is [`WindowType::Popup`], the parent must also be set via
+    /// [`with_parent_window`](Self::with_parent_window), and the position is interpreted
+    /// relative to that parent.
+    ///
+    /// See [`WindowType::Popup`] for the per-platform behavior, including how to obtain a
+    /// rounded, native-looking popup on macOS.
+    pub fn with_window_type(mut self, window_type: WindowType) -> Self {
+        self.window_type = window_type;
+        self
+    }
+
+    /// Returns if the window type is a popup or a normal window
+    #[inline]
+    pub fn window_type(&self) -> WindowType {
+        self.window_type
+    }
+
+    /// Sets the positioner used to place the window relative to its anchor rect.
+    ///
+    /// See [`WindowPositioner`] and its fields for what each part of the positioner controls and
+    /// its default when left as `None`.
+    ///
+    /// ## Platform-specific
+    ///
+    /// - **Wayland:** Only takes effect when the window is a [`WindowType::Popup`], since the
+    ///   Wayland positioner is part of the `xdg_popup` protocol role.
+    /// - **macOS, Windows:** Works for both [`WindowType::Window`] and [`WindowType::Popup`]. A
+    ///   [`WindowType::Popup`] always requires a parent window to be set via
+    ///   [`with_parent_window`](Self::with_parent_window). A [`WindowType::Window`] without a
+    ///   parent is positioned relative to the screen's available space instead of the parent's
+    ///   content area.
+    /// - **X11, Web, Android, iOS, Orbital:** No effect.
+    #[inline]
+    pub fn with_positioner(mut self, positioner: WindowPositioner) -> Self {
+        self.positioner = Some(positioner);
+        self
+    }
+
+    /// Sets whether a [`WindowType::Dialog`] is modal, i.e. blocks interaction with its parent
+    /// while open. Has no effect on other [`WindowType`]s.
+    ///
+    /// The default is non-modal.
+    ///
+    /// ## Platform-specific
+    ///
+    /// - **Wayland:** Implemented via the `xdg-dialog-v1` protocol's modal state
+    ///   (`xdg_dialog_v1.set_modal`). Ignored if the compositor doesn't support `xdg-dialog-v1`,
+    ///   since a normal window is then created instead of a dialog (see [`WindowType::Dialog`]).
+    /// - **Windows:** Implemented by disabling the parent window (`EnableWindow`) while the dialog
+    ///   is visible. The dialog can't be minimized, since a minimized dialog has no taskbar button
+    ///   to restore it from while the parent stays disabled.
+    /// - **macOS:** Implemented by presenting the dialog as a sheet on its parent window.
+    /// - **X11, Web, Android, iOS, Orbital:** No effect, since [`WindowType::Dialog`] is not
+    ///   implemented.
+    #[inline]
+    pub fn with_modal(mut self, modal: bool) -> Self {
+        self.modal = modal;
         self
     }
 }
@@ -405,6 +618,9 @@ impl Clone for WindowAttributes {
             parent_window: self.parent_window.clone(),
             fullscreen: self.fullscreen.clone(),
             platform: self.platform.as_ref().map(|platform| platform.box_clone()),
+            window_type: self.window_type,
+            positioner: self.positioner,
+            modal: self.modal,
         }
     }
 }
@@ -435,6 +651,9 @@ impl Default for WindowAttributes {
             platform: Default::default(),
             cursor: Cursor::default(),
             blur: Default::default(),
+            window_type: Default::default(),
+            positioner: Default::default(),
+            modal: Default::default(),
         }
     }
 }
@@ -451,7 +670,7 @@ pub(crate) struct SendSyncRawWindowHandle(pub(crate) rwh_06::RawWindowHandle);
 unsafe impl Send for SendSyncRawWindowHandle {}
 unsafe impl Sync for SendSyncRawWindowHandle {}
 
-pub trait PlatformWindowAttributes: AsAny + std::fmt::Debug + Send + Sync {
+pub trait PlatformWindowAttributes: Any + std::fmt::Debug + Send + Sync {
     fn box_clone(&self) -> Box<dyn PlatformWindowAttributes>;
 }
 
@@ -475,7 +694,35 @@ impl_dyn_casting!(PlatformWindowAttributes);
 ///
 /// **Web:** The [`Window`], which is represented by a `HTMLElementCanvas`, can
 /// not be closed by dropping the [`Window`].
-pub trait Window: AsAny + Send + Sync + fmt::Debug {
+pub trait Window: Any + Send + Sync + fmt::Debug {
+    /// Returns the window type of this window
+    fn window_type(&self) -> WindowType;
+
+    /// Returns the positioner used to place this window relative to its anchor rect.
+    ///
+    /// Returns [`WindowPositioner::default`] if this window doesn't use anchor positioning, see
+    /// [`WindowAttributes::with_positioner`].
+    ///
+    /// ## Platform-specific
+    ///
+    /// - **Wayland:** Always [`WindowPositioner::default`] unless the window is a
+    ///   [`WindowType::Popup`], since the Wayland positioner is part of the `xdg_popup` protocol
+    ///   role.
+    fn positioner(&self) -> WindowPositioner {
+        WindowPositioner::default()
+    }
+
+    /// Sets the positioner used to place this window relative to its anchor rect.
+    ///
+    /// No-op if this window doesn't use anchor positioning, see
+    /// [`WindowAttributes::with_positioner`].
+    ///
+    /// ## Platform-specific
+    ///
+    /// - **Wayland:** No-op unless the window is a [`WindowType::Popup`], since the Wayland
+    ///   positioner is part of the `xdg_popup` protocol role.
+    fn set_positioner(&self, _positioner: WindowPositioner) {}
+
     /// Returns an identifier unique to the window.
     fn id(&self) -> WindowId;
 
@@ -648,10 +895,19 @@ pub trait Window: AsAny + Send + Sync + fmt::Debug {
     /// The coordinates can be negative if the top-left hand corner of the window is outside
     /// of the visible screen region, or on another monitor than the primary.
     ///
+    /// For a [`WindowType::Popup`] or [`WindowType::Dialog`] with a parent, the position is instead
+    /// reported relative to the top-left hand corner of the parent window's content area,
+    /// mirroring the coordinate system used by [`Window::set_outer_position`] and
+    /// [`WindowAttributes::with_position`].
+    ///
     /// ## Platform-specific
     ///
     /// - **Web:** Returns the top-left coordinates relative to the viewport.
-    /// - **Android / Wayland:** Always returns [`RequestError::NotSupported`].
+    /// - **Android:** Always returns [`RequestError::NotSupported`].
+    /// - **Wayland:** For a top-level window this always returns [`RequestError::NotSupported`],
+    ///   since the compositor does not report absolute positions. For a [`WindowType::Popup`] the
+    ///   compositor-decided position relative to the parent is returned once the popup has been
+    ///   configured (before that, [`RequestError::NotSupported`]).
     fn outer_position(&self) -> Result<PhysicalPosition<i32>, RequestError>;
 
     /// Sets the position of the window on the desktop.
@@ -834,7 +1090,7 @@ pub trait Window: AsAny + Send + Sync + fmt::Debug {
     ///
     /// ## Platform-specific
     ///
-    /// - **iOS / Android / Web / Wayland / Orbital:** Always returns [`None`].
+    /// - **iOS / Android / Web / Orbital:** Always returns [`None`].
     fn surface_resize_increments(&self) -> Option<PhysicalSize<u32>>;
 
     /// Sets resize increments of the surface.
@@ -846,7 +1102,6 @@ pub trait Window: AsAny + Send + Sync + fmt::Debug {
     ///
     /// - **macOS:** Increments are converted to logical size and then macOS rounds them to whole
     ///   numbers.
-    /// - **Wayland:** Not implemented.
     /// - **iOS / Android / Web / Orbital:** Unsupported.
     fn set_surface_resize_increments(&self, increments: Option<Size>);
 
@@ -880,8 +1135,18 @@ pub trait Window: AsAny + Send + Sync + fmt::Debug {
     ///
     /// ## Platform-specific
     ///
+    /// - **macOS:** Renders a translucent system material behind the window's contents, which is
+    ///   tinted and follows the window's appearance, rather than a blur of a specific radius. Which
+    ///   material is used can be chosen with `WindowAttributesMacOS::with_blur_material` and
+    ///   `WindowExtMacOS::set_blur_material`. The window's `contentView` is a container holding the
+    ///   view returned by `raw-window-handle`, and the material is a sibling behind it. With the
+    ///   `private-apple-apis` Cargo feature enabled, a private API is used instead to apply an
+    ///   untinted backdrop blur of a fixed radius; this can cause App Store rejection. On macOS
+    ///   10.12 and older, enabling blur makes the window's views layer-backed, which may break the
+    ///   association with an attached `NSOpenGLContext`.
     /// - **Android / iOS / X11 / Web / Windows:** Unsupported.
-    /// - **Wayland:** Only works with org_kde_kwin_blur_manager protocol.
+    /// - **Wayland:** Only works with `org_kde_kwin_blur_manager` or
+    ///   `ext_background_effect_manager_v1` protocol.
     fn set_blur(&self, blur: bool);
 
     /// Modifies the window's visibility.
@@ -933,6 +1198,8 @@ pub trait Window: AsAny + Send + Sync + fmt::Debug {
     ///
     /// ## Platform-specific
     ///
+    /// - **Windows:** [`WindowButtons::MINIMIZE`] is ignored for a modal [`WindowType::Dialog`],
+    ///   which can't be minimized (see [`WindowAttributes::with_modal`]).
     /// - **Wayland / X11 / Orbital:** Not implemented.
     /// - **Web / iOS / Android:** Unsupported.
     fn set_enabled_buttons(&self, buttons: WindowButtons);
@@ -1366,7 +1633,7 @@ pub trait Window: AsAny + Send + Sync + fmt::Debug {
     /// ## Platform-specific
     ///
     /// - **X11:** Un-grabs the cursor.
-    /// - **Wayland:** Requires the cursor to be inside the window to be dragged.
+    /// - **Wayland:** Requires a pointer button or touch point to be down inside the window.
     /// - **macOS:** May prevent the button release event to be triggered.
     /// - **iOS / Android / Web:** Always returns an [`RequestError::NotSupported`].
     fn drag_window(&self) -> Result<(), RequestError>;
@@ -1378,6 +1645,7 @@ pub trait Window: AsAny + Send + Sync + fmt::Debug {
     ///
     /// ## Platform-specific
     ///
+    /// - **Wayland:** Requires a pointer button or touch point to be down inside the window.
     /// - **macOS:** Always returns an [`RequestError::NotSupported`]
     /// - **iOS / Android / Web:** Always returns an [`RequestError::NotSupported`].
     fn drag_resize_window(&self, direction: ResizeDirection) -> Result<(), RequestError>;
@@ -1470,6 +1738,7 @@ impl rwh_06::HasWindowHandle for dyn Window + '_ {
 /// Use this enum with [`Window::set_cursor_grab`] to grab the cursor.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[allow(clippy::exhaustive_enums)]
 pub enum CursorGrabMode {
     /// No grabbing of the cursor is performed.
     None,
@@ -1500,6 +1769,7 @@ pub enum CursorGrabMode {
 /// Defines the orientation that a window resize will be performed.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[allow(clippy::exhaustive_enums)]
 pub enum ResizeDirection {
     East,
     North,
@@ -1530,6 +1800,7 @@ impl From<ResizeDirection> for CursorIcon {
 /// The theme variant to use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[allow(clippy::exhaustive_enums)]
 pub enum Theme {
     /// Use the light variant.
     Light,
@@ -1547,6 +1818,7 @@ pub enum Theme {
 /// [`Informational`]: Self::Informational
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[allow(clippy::exhaustive_enums)]
 pub enum UserAttentionType {
     /// ## Platform-specific
     ///
@@ -1582,6 +1854,7 @@ bitflags::bitflags! {
 /// - **iOS / Android / Web / Wayland:** Unsupported.
 #[derive(Debug, Default, PartialEq, Eq, Clone, Copy, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[allow(clippy::exhaustive_enums)]
 pub enum WindowLevel {
     /// The window will always be below normal windows.
     ///
@@ -1682,6 +1955,7 @@ bitflags! {
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Hash)]
+#[non_exhaustive]
 pub enum ImeSurroundingTextError {
     /// Text exceeds 4000 bytes
     TextTooLong,
@@ -1794,6 +2068,7 @@ impl ImeSurroundingText {
 
 /// Request to send to IME.
 #[derive(Debug, PartialEq, Clone)]
+#[non_exhaustive]
 pub enum ImeRequest {
     /// Enable the IME with the [`ImeCapabilities`] and [`ImeRequestData`] as initial state. When
     /// the [`ImeRequestData`] is **not** matching capabilities fully, the default values will be
@@ -2168,7 +2443,7 @@ mod tests {
             .is_some()
         );
 
-        let text: &[u8] = ['a' as u8; 8000].as_slice();
+        let text: &[u8] = [b'a'; 8000].as_slice();
         let text = std::str::from_utf8(text).unwrap();
         assert_eq!(
             ImeSurroundingText::new(text.into(), 0, 0),

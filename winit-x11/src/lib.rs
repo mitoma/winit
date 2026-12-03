@@ -1,5 +1,10 @@
 //! # X11
 
+#![warn(clippy::exhaustive_enums)]
+
+#[macro_use]
+extern crate tracing;
+
 use dpi::Size;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
@@ -15,7 +20,7 @@ macro_rules! os_error {
 
 mod activation;
 mod atoms;
-mod dnd;
+mod data_transfer;
 mod event_loop;
 mod event_processor;
 pub mod ffi;
@@ -26,10 +31,13 @@ mod window;
 mod xdisplay;
 mod xsettings;
 
+pub use data_transfer::{Selection, SelectionReader, SelectionType};
+
 /// X window type. Maps directly to
 /// [`_NET_WM_WINDOW_TYPE`](https://specifications.freedesktop.org/wm-spec/wm-spec-1.5.html).
 #[derive(Debug, Default, Copy, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub enum WindowType {
     /// A desktop feature. This can include a single window containing desktop icons with the same
     /// dimensions as the screen, allowing the desktop environment to have full control of the
