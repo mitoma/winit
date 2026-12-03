@@ -308,8 +308,12 @@ impl Canvas {
         F: 'static + FnMut(PhysicalKey, Key, Option<SmolStr>, KeyLocation, bool, ModifiersState),
     {
         let prevent_default = Rc::clone(&self.prevent_default);
+        let is_support_edit_context = self.is_support_edit_context();
         self.handlers.borrow_mut().on_keyboard_release =
             Some(self.common.add_event("keyup", move |event: KeyboardEvent| {
+                if is_support_edit_context && event.is_composing() {
+                    return;
+                }
                 if prevent_default.get() {
                     event.prevent_default();
                 }
@@ -331,8 +335,12 @@ impl Canvas {
         F: 'static + FnMut(PhysicalKey, Key, Option<SmolStr>, KeyLocation, bool, ModifiersState),
     {
         let prevent_default = Rc::clone(&self.prevent_default);
+        let is_support_edit_context = self.is_support_edit_context();
         self.handlers.borrow_mut().on_keyboard_press =
             Some(self.common.add_event("keydown", move |event: KeyboardEvent| {
+                if is_support_edit_context && event.is_composing() {
+                    return;
+                }
                 if prevent_default.get() {
                     event.prevent_default();
                 }
@@ -640,10 +648,13 @@ impl Canvas {
         self.set_current_size(current_size);
         let new_size = {
             let new_size = Arc::new(Mutex::new(current_size));
-            event_handler(self.id, WindowEvent::ScaleFactorChanged {
-                scale_factor: scale,
-                surface_size_writer: SurfaceSizeWriter::new(Arc::downgrade(&new_size)),
-            });
+            event_handler(
+                self.id,
+                WindowEvent::ScaleFactorChanged {
+                    scale_factor: scale,
+                    surface_size_writer: SurfaceSizeWriter::new(Arc::downgrade(&new_size)),
+                },
+            );
 
             *new_size.lock().unwrap()
         };
