@@ -53,6 +53,10 @@ impl Inner {
     pub(crate) fn disable_edit_context(&self) {
         self.canvas.disable_edit_context()
     }
+
+    pub(crate) fn set_ime_cursor_area(&self, position: Position, size: Size) {
+        self.canvas.set_ime_cursor_area(position, size)
+    }
 }
 
 impl Window {
@@ -340,11 +344,19 @@ impl RootWindow for Window {
         let support_edit_context = self.inner.queue(|inner| inner.is_support_edit_context());
         if support_edit_context {
             match request {
-                ImeRequest::Enable(_ime_enable_request) => self.inner.dispatch(move |inner| {
-                    inner.enable_edit_context();
-                }),
-                ImeRequest::Update(_ime_request_data) => {
-                    // Currently an intentional no-op
+                ImeRequest::Enable(enable) => {
+                    let (_, request_data) = enable.into_raw();
+                    self.inner.dispatch(move |inner| {
+                        inner.enable_edit_context();
+                        if let Some((position, size)) = request_data.cursor_area {
+                            inner.set_ime_cursor_area(position, size);
+                        }
+                    })
+                },
+                ImeRequest::Update(request_data) => {
+                    if let Some((position, size)) = request_data.cursor_area {
+                        self.inner.dispatch(move |inner| inner.set_ime_cursor_area(position, size));
+                    }
                 },
                 ImeRequest::Disable => {
                     self.inner.dispatch(move |inner| inner.disable_edit_context())

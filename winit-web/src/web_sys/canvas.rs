@@ -3,13 +3,13 @@ use std::ops::Deref;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use dpi::{LogicalPosition, PhysicalPosition, PhysicalSize};
+use dpi::{LogicalPosition, PhysicalPosition, PhysicalSize, Position, Size};
 use js_sys::{Array, Function, Reflect};
 use smol_str::SmolStr;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{
-    CompositionEvent, CssStyleDeclaration, Document, Event, EventTarget, FocusEvent,
+    CompositionEvent, CssStyleDeclaration, Document, DomRect, Event, EventTarget, FocusEvent,
     HtmlCanvasElement, KeyboardEvent, Navigator, PointerEvent, WheelEvent,
 };
 use winit_core::error::CreateWindowError;
@@ -553,6 +553,48 @@ impl Canvas {
             let canvas_js = JsValue::from(self.raw());
             Reflect::set(&canvas_js, &JsValue::from_str("editContext"), raw_edit_context)
                 .expect("Failed to set editContext on canvas");
+        }
+    }
+
+    /// Tell the IME where the caret is, so the candidate window can be placed next to it.
+    ///
+    /// EditContext expects bounds in viewport-relative CSS pixels.
+    pub(crate) fn set_ime_cursor_area(&self, position: Position, size: Size) {
+        let Some(raw_edit_context) = &self.common.raw_edit_context else {
+            return;
+        };
+
+        let scale_factor = super::scale_factor(&self.common.window);
+        let origin = self.position();
+        let position = position.to_logical::<f64>(scale_factor);
+        let size = size.to_logical::<f64>(scale_factor);
+
+        let call = |method: &str, rect: &DomRect| {
+            let Ok(func) = Reflect::get(raw_edit_context, &JsValue::from_str(method)) else {
+                return;
+            };
+            if let Some(func) = func.dyn_ref::<Function>() {
+                let _ = func.call1(raw_edit_context, rect);
+            }
+        };
+
+        if let Ok(rect) = DomRect::new_with_x_and_y_and_width_and_height(
+            origin.x + position.x,
+            origin.y + position.y,
+            size.width,
+            size.height,
+        ) {
+            call("updateSelectionBounds", &rect);
+        }
+
+        let bounds = self.common.raw.get_bounding_client_rect();
+        if let Ok(rect) = DomRect::new_with_x_and_y_and_width_and_height(
+            bounds.x(),
+            bounds.y(),
+            bounds.width(),
+            bounds.height(),
+        ) {
+            call("updateControlBounds", &rect);
         }
     }
 
